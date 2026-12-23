@@ -61,8 +61,7 @@ s.commit(d)?
 
 - [x] A write is there in full or not at all, and nothing shows in the state before it is stored
 - [x] With `clot.file`, a write survives a power cut once `commit` returns
-- [x] Calls marked `.Once` never run again by themselves after a crash
-- [x] Calls marked `.Safe` run again by themselves
+- [x] After a crash, it says which calls are safe to run again (`.Safe`) and which need a decision (`.Once`)
 - [x] Snapshots, so opening doesn't have to read everything
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
