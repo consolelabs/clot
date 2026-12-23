@@ -28,8 +28,8 @@ happened, and after a crash it tells you what is left to do.
 ## Quick start
 
 ```sh
-blood pkg add github:phucledien/clot@v0.1.0 --path core
-blood pkg add github:phucledien/clot@v0.1.0 --path file --caps Fs
+blood pkg add github:phucledien/clot@v0.1.0 --path core --name clot
+blood pkg add github:phucledien/clot@v0.1.0 --path file --name clot.file --caps Fs
 ```
 
 ```blood

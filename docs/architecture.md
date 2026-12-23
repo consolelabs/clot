@@ -4,9 +4,9 @@
 
 ```mermaid
 flowchart LR
-  app[Your program] -->|draft| core[clot<br>rules, no I/O]
-  core -->|row of bytes| host[Host<br>clot.file, IndexedDB, ...]
-  host -->|stored| disk[(Storage)]
+  app["Your program"] -->|draft| core["clot<br/>rules, no I/O"]
+  core -->|row of bytes| host["Host<br/>clot.file, IndexedDB, ..."]
+  host -->|stored| disk[("Storage")]
   host -->|saved| core
   disk -->|load, after a restart| core
 ```
