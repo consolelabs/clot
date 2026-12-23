@@ -1,10 +1,20 @@
 # Format
 
-Version 1. Numbers are little-endian. This will change, and there is no upgrade path yet.
+Version 1. Numbers are little-endian.
+
+## What stays the same
+
+- **Later versions of `clot` will always open version 1 files.** Tests hold it to that with
+  [files saved in version 1](../file/format_tests.blood), which are never changed.
+- **Any change to the bytes gets a new version number**, however small.
+- **An older `clot` refuses a newer file** with `Error.Version` and leaves it alone.
+
+What goes in an entry, a call or a snapshot's own state is up to your program, and so is changing it safely.
 
 ## File
 
-A `.clot` file is an 8-byte header and then rows.
+A `.clot` file is an 8-byte header and then rows. In a folder, each is named after its first row's number: twenty
+digits, padded with zeros, and `.clot`. The one with the greatest number is the newest. That is part of version 1 too.
 
 | Field | Size |
 | --- | --- |
@@ -16,7 +26,7 @@ Each row:
 | Field | Size |
 | --- | --- |
 | Length of the row's bytes | `u32` |
-| CRC-32C checksum | `u32` |
+| CRC-32C checksum of the row number (8 bytes) and then the row's bytes | `u32` |
 | Row number | `u64` |
 | The row's bytes | the length above |
 

@@ -1,0 +1,75 @@
+/// A pretend deploy in three steps. Press Ctrl-C during one, run it again, and it goes on from there.
+/// Nothing is really deployed: each step only waits a few seconds.
+namespace deploy
+
+/// Where the history is kept, in the folder you run this from.
+const FOLDER: str = "deploy-history"
+
+pub fn main() -> u8 fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    provide { std.sys.Host } { run()? }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let s = clot.file.Store.open(FOLDER)?
+    defer s.close()
+
+    // Save the whole plan first, in one write. Building and uploading twice is harmless. Emailing
+    // everyone twice isn't.
+    if s.history().items().is_empty() && s.history().calls().is_empty() {
+        let d = s.history().draft()
+        let _ = d.ask(.Safe, b"build")
+        let _ = d.ask(.Safe, b"upload")
+        let _ = d.ask(.Once, b"email everyone")
+        s.commit(d)?
+    } else { say("Picking up where the last run stopped.")? }
+
+    while !s.history().calls().is_empty() {
+        let call = s.history().calls()[0].clone()
+        let step = std.text.from_utf8_lossy(call.body)
+        let d = s.history().draft()
+        match call.next() {
+            // Not started yet, or safe to repeat.
+            .Run => {
+                d.start(call.id)
+                s.commit(d)?
+                say("$step ...")?
+                std.sys.Clock.sleep(std.time.seconds(4))
+                let done = s.history().draft()
+                done.finish(call.id, b"ok")
+                s.commit(done)?
+                say("$step: done")?
+            }
+            // It was running when the last run stopped, so only a person can say.
+            .Decide => {
+                say("\"$step\" was cut off, and may have happened. Did it? [y/n]")?
+                match answer()? {
+                    "y" => d.finish(call.id, b"a person said it happened"),
+                    "n" => d.retry(call.id),
+                    _ => { say("Then it stays undecided. Run this again once you know.")?; return 1 }
+                }
+                s.commit(d)?
+            }
+            // Something else in this program is on it. Here nothing is.
+            .Wait => return 1,
+        }
+    }
+
+    // Keep only what the next run needs: how many deploys there have been.
+    let before: u64 = if s.history().base() is .Some(b) { std.text.from_utf8_lossy(b).parse_u64() ?? 0 } else { 0 }
+    s.snapshot(std.bytes.of_str("${before + 1}"))?
+    let _ = s.prune()?
+    say("Deployed. Total so far: ${before + 1}.")?
+    0
+}
+
+fn say(words: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$words\n"))? }
+
+/// One line from the keyboard. Empty at the end of input.
+fn answer() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut line)? > 0 {
+        let text = std.text.from_utf8_lossy(line.view_of())
+        if text.contains("\n") { return text.trim().clone() }
+    }
+    ""
+}

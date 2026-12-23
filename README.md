@@ -24,13 +24,14 @@
 happened, and after a crash it tells you what is left to do.
 
 > [!NOTE]
-> Early. The API and the file format will change.
+> Early. The API will change. The file format won't leave your data behind: later versions will always open files
+> written since version 0.1.0.
 
 ## Quick start
 
 ```sh
-blood pkg add github:phucledien/clot@v0.1.0 --path core --name clot
-blood pkg add github:phucledien/clot@v0.1.0 --path file --name clot.file --caps Fs
+blood pkg add github:phucledien/clot@v0.2.0 --path core --name clot
+blood pkg add github:phucledien/clot@v0.2.0 --path file --name clot.file --caps Fs
 ```
 
 ```blood
@@ -58,12 +59,36 @@ d.finish(call, b"ok")
 s.commit(d)?
 ```
 
+### Try it
+
+[examples/deploy](examples/deploy/deploy.blood) pretends to deploy something in three steps. Press Ctrl-C during one,
+then run it again:
+
+```sh
+git clone https://github.com/phucledien/clot && cd clot
+blood run deploy.main
+```
+
+```text
+upload ...
+upload: done
+email everyone ...
+^C
+$ blood run deploy.main
+Picking up where the last run stopped.
+"email everyone" was cut off, and may have happened. Did it? [y/n]
+```
+
+Building and uploading twice is harmless, so those just run again. The email isn't, so it asks.
+
 ## Features
 
 - [x] A write is there in full or not at all, and nothing shows in the state before it is stored
 - [x] With `clot.file`, a write survives a power cut once `commit` returns
 - [x] After a crash, it says which calls are safe to run again (`.Safe`) and which need a decision (`.Once`)
 - [x] Snapshots, so opening doesn't have to read everything
+- [x] `prune()` deletes the files from before the newest snapshot, when you ask it to
+- [x] A stable [file format](docs/format.md), checked against saved version 1 files
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
 - [x] A second program can't open the same folder
@@ -72,11 +97,9 @@ s.commit(d)?
 
 ### Not yet
 
-- [ ] Deleting old files after a snapshot
 - [ ] Compression
 - [ ] Encryption. Data is stored as plain text
 - [ ] More than one process at a time per folder
-- [ ] A file format that stays the same between versions
 
 A bad last row looks the same as an unfinished write, so it is dropped too.
 

@@ -1,0 +1,92 @@
+namespace clot.file
+
+priv fn files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { segments(dir)?.len() }
+
+/// What each prune said it deleted.
+priv fn prune_a_few(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    defer s.close()
+    add(mut s, "a")?
+    let none = s.prune()?
+    s.snapshot(b"a")?
+    add(mut s, "b")?
+    s.snapshot(b"ab")?
+    add(mut s, "c")?
+    std.sys.Fs.write("$dir/before-the-big-move1.clot", [1])?
+    let old = s.prune()?
+    let again = s.prune()?
+    add(mut s, "d")?
+    [none, old, again]
+}
+
+test "pruning leaves only the newest file, and everything still opens" {
+    provide { std.sys.MemFs } {
+        assert prune_a_few("/h")? == [0, 2, 0]
+        assert files("/h")? == 1 && std.sys.Fs.exists("/h/before-the-big-move1.clot")?
+        assert read_back("/h")? == "abcd"
+    }
+}
+
+test "a store that failed doesn't prune" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let s = Store.open("/h")?
+            defer s.close()
+            add(mut s, "a")?
+            s.snapshot(b"a")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert !(try { add(mut s, "b")?; true } catch { _ => false })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert try { let _ = s.prune()?; false } catch { Unusable.Failed => true, _ => false }
+            assert files("/h")? == 2
+        }
+    }
+}
+
+/// Three files' worth of work with a prune after each snapshot. Returns what was confirmed.
+priv fn work_and_prune(dir: str) -> str needs { std.sys.Fs } {
+    let done = ""
+    let opened = try { Option.Some(Store.open(dir)?) } catch { _ => .None }
+    let .Some(s) = move opened else { return done }
+    try {
+        for t in ["a", "b", "c"] {
+            add(mut s, t)?
+            done.push(t)
+            let state = texts(s)
+            s.snapshot(std.bytes.of_str(state))?
+            let _ = s.prune()?
+        }
+    } catch { _ => {} }
+    s.close()
+    done
+}
+
+test "nothing confirmed is lost when pruning is cut short at any point" {
+    let left_over: u64 = 0
+    for seed in 0..16u64 {
+        for op in 0..60u64 {
+            for on_folder in [false, true] {
+                provide { std.sim.SimDisk } {
+                    std.sim.Disk.faults(if on_folder { std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: op } } else { std.sim.SimFsFaults { eio_at: op, space: 0 } })
+                    let done = ""
+                    provide { std.sys.SimFs } { done = work_and_prune("/h") }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.sim.Disk.crash(seed * 1000 + op)
+                    provide { std.sys.SimFs } {
+                        if done.len() > 0 && files("/h")? > 1 { left_over = left_over + 1 }
+                        let got = read_back("/h")?
+                        assert got.starts_with(done) && "abc".starts_with(got) && got.len() <= done.len() + 1
+                        // It carries on, and the next prune clears up what the last one left.
+                        let s = Store.open("/h")?
+                        defer s.close()
+                        s.snapshot(std.bytes.of_str(got))?
+                        let _ = s.prune()?
+                        assert files("/h")? == 1 && texts(s) == got
+                    }
+                }
+            }
+        }
+    }
+    // Some of those did stop between a snapshot and the end of its prune.
+    assert left_over > 0
+}

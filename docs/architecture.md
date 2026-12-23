@@ -77,6 +77,9 @@ history/
   the folder.
 - **Saving** adds one row at the end and flushes the drive. On macOS that is `F_FULLFSYNC`, since `fsync` alone
   doesn't promise to reach the disk there.
+- **`prune()`** deletes every file but the newest. It never happens by itself, because the old files are the only
+  copy of what happened before the snapshot. They're also what you'd fall back on if the newest file got damaged.
+  Stopping halfway is harmless: the newest file is already safely on the drive, and the next `prune()` finishes the job.
 - **After a failed write** the store refuses to go on, because what reached the disk is unknown. Open it again.
 
 ## Write your own storage

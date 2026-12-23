@@ -1,6 +1,6 @@
 /// Rows in a folder, for a host that keeps the history itself. [[Store]] is this plus a [[clot.Clot]].
-/// Each snapshot starts a new file, so opening reads only the newest one, and the older files stay
-/// behind as history.
+/// Each snapshot starts a new file, so opening reads only the newest one. The older files stay
+/// behind as history until [[Log.prune]].
 namespace clot.file
 
 @derive(Copy, Eq, Show)
@@ -28,12 +28,25 @@ priv fn segment(dir: str, seq: u64) -> str {
     "$dir/$name$digits.clot"
 }
 
+/// Twenty digits and `.clot`. Anything else in the folder isn't ours to read or delete.
+priv fn is_segment(name: str) -> bool {
+    if name.len() != 25 || !name.ends_with(".clot") { return false }
+    for i in 0..20 { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn segments(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if is_segment(entry.name) { out.push(entry.name.clone()) }
+    }
+    out
+}
+
 /// The newest segment's path. Names are zero-padded, so the greatest name is the newest.
 priv fn newest(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let best = ""
-    for entry in std.sys.Fs.list(dir)? {
-        if entry.name.len() == 25 && entry.name.ends_with(".clot") && entry.name > best { best = entry.name.clone() }
-    }
+    for name in segments(dir)? { if name > best { best = name.clone() } }
     if best.is_empty() { .None } else { .Some("$dir/$best") }
 }
 
@@ -91,6 +104,22 @@ pub fn Log.append(mut l: Log, row: clot.Row) needs { std.sys.Fs } fails { std.sy
         l.end = l.end + bytes.len()
     }
     l.failed = false
+}
+
+/// Deletes the files from before the newest snapshot, and says how many. They are never read again, but
+/// they are the only copy of what happened before it. Opening stays safe if this is cut short.
+pub fn Log.prune(l: Log) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    if l.failed { fail .Failed }
+    // The newest file was flushed, name and all, when it was made or opened. So whatever happens to
+    // the others from here on, it's still there.
+    let .Some(keep) = newest(l.dir)? else { return 0 }
+    let gone: u64 = 0
+    for name in segments(l.dir)? {
+        let path = "${l.dir}/$name"
+        if path != keep { std.sys.Fs.remove(path)?; gone = gone + 1 }
+    }
+    if gone > 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(l.dir))? }
+    gone
 }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {

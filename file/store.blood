@@ -45,6 +45,12 @@ pub fn Store.snapshot(mut s: Store, body: [u8]) needs { std.sys.Fs } fails { std
     s.keep(row)?
 }
 
+/// Deletes the files from before the newest snapshot, and says how many. See [[Log.prune]].
+pub fn Store.prune(s: Store) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    if s.failed { fail .Failed }
+    s.log.prune()?
+}
+
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { log, .. } = move s
     log.close()

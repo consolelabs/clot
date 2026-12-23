@@ -1,0 +1,8 @@
+/// A pretend deploy to stop halfway and start again.
+Package {
+    name: "deploy"
+    version: "0.1.0"
+    entry: "deploy.main"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [Dep { name: "clot" }, Dep { name: "clot.file", caps: [.Fs] }]
+}

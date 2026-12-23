@@ -1,0 +1,119 @@
+/// Files written in version 1, kept as they were. Every later version has to open them, so add new
+/// samples beside these and never change one.
+namespace clot.file
+
+priv const FIRST: [str; 5] = [
+    "434c4f54010000004b0000001dc508ef000000000000000001000006000000686920e29c930000000000010000000000",
+    "00000000040000007265616401010000000000000001060000006465706c6f790102000000000000000105000000656d",
+    "61696c14000000f018e0d8010000000000000001000200000000000000000201000000000000001100000071c1cdc102",
+    "000000000000000100040000000000000000020000006f6b140000001da6aac903000000000000000100030100000000",
+    "000000020100000000000000",
+]
+
+/// Begins with a snapshot, taken after everything in `FIRST`.
+priv const SECOND: [str; 3] = [
+    "434c4f54010000003b000000f5acef4f04000000000000000101030000000000000006000000736f2066617201000000",
+    "000000000101060000006465706c6f790200000000000000010005000000656d61696c0b000000df79fadf0500000000",
+    "000000010000040000006d6f7265",
+]
+
+priv fn sample(lines: [str]) -> Vec<u8> {
+    let hex = ""
+    for line in lines { hex.push(line) }
+    let out = Vec.filled<u8>(hex.len() / 2, 0)
+    let n = std.enc.hex_decode(hex, mut out) ?? 0
+    out[0..n].to_vec()
+}
+
+priv const FIRST_NAME: str = "/h/00000000000000000000.clot"
+priv const SECOND_NAME: str = "/h/00000000000000000004.clot"
+
+test "a version 1 file opens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write(FIRST_NAME, sample(FIRST))?
+        let s = Store.open("/h")?
+        defer s.close()
+        let h = s.history()
+        assert s.torn() == 0 && h.next_seq() == 4 && h.base() is .None
+        assert h.items().to_vec() == [
+            .Entry { body: std.bytes.of_str("hi ✓") },
+            .Entry { body: [] },
+            .Asked { call: 0, repeat: .Safe, body: std.bytes.of_str("read") },
+            .Asked { call: 1, repeat: .Once, body: std.bytes.of_str("deploy") },
+            .Asked { call: 2, repeat: .Once, body: std.bytes.of_str("email") },
+            .Started { call: 0 },
+            .Started { call: 1 },
+            .Finished { call: 0, body: std.bytes.of_str("ok") },
+            .Retried { call: 1 },
+            .Started { call: 1 },
+        ]
+        open_calls(h)
+    }
+}
+
+test "a version 1 snapshot opens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write(FIRST_NAME, sample(FIRST))?
+        std.sys.Fs.write(SECOND_NAME, sample(SECOND))?
+        let s = Store.open("/h")?
+        defer s.close()
+        let h = s.history()
+        assert s.torn() == 0 && h.next_seq() == 6
+        assert h.base() == .Some(std.bytes.of_str("so far"))
+        assert h.items().to_vec() == [.Entry { body: std.bytes.of_str("more") }]
+        open_calls(h)
+    }
+}
+
+/// Both samples end with a deploy that may have happened and an email that was never started.
+priv fn open_calls(h: clot.Clot) {
+    assert h.calls().to_vec() == [
+        clot.Call { id: 1, repeat: .Once, state: .Interrupted, body: std.bytes.of_str("deploy") },
+        clot.Call { id: 2, repeat: .Once, state: .Asked, body: std.bytes.of_str("email") },
+    ]
+}
+
+test "this version writes the same bytes" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/h")?
+        defer s.close()
+        let d = s.history().draft()
+        d.entry(std.bytes.of_str("hi ✓"))
+        d.entry(b"")
+        let read = d.ask(.Safe, b"read")
+        let deploy = d.ask(.Once, b"deploy")
+        let _ = d.ask(.Once, b"email")
+        s.commit(d)?
+        let d = s.history().draft()
+        d.start(read)
+        d.start(deploy)
+        s.commit(d)?
+        let d = s.history().draft()
+        d.finish(read, b"ok")
+        s.commit(d)?
+        let d = s.history().draft()
+        d.retry(deploy)
+        d.start(deploy)
+        s.commit(d)?
+        s.snapshot(b"so far")?
+        let d = s.history().draft()
+        d.entry(b"more")
+        s.commit(d)?
+        assert std.sys.Fs.read(FIRST_NAME)? == sample(FIRST)
+        assert std.sys.Fs.read(SECOND_NAME)? == sample(SECOND)
+    }
+}
+
+test "a file from a later version is refused and left alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let later = sample(FIRST)
+        later[4] = 2
+        std.sys.Fs.write(FIRST_NAME, later)?
+        let refused = try { let s = Store.open("/h")?; s.close(); false } catch { clot.Error.Version { got } => got == 2, _ => false }
+        assert refused
+        assert std.sys.Fs.read(FIRST_NAME)? == later
+    }
+}
