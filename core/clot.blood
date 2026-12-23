@@ -1,0 +1,198 @@
+/// A history that survives crashes. The host owns the storage (a file, SQLite, IndexedDB); `clot`
+/// owns the rules. Build a [[Draft]], turn it into a [[Row]], store the row, then call
+/// [[Clot.saved]]. Nothing shows up in the state before the host says its row is stored.
+namespace clot
+
+/// What may happen to a call that started but whose result was never saved.
+@derive(Copy, Eq, Show)
+pub enum Repeat {
+    /// Running it twice does no harm, so it runs again.
+    Safe,
+    /// It may already have happened, so someone has to decide.
+    Once,
+}
+
+/// One thing that happened. Bodies are the caller's own bytes.
+@derive(Eq, Show)
+pub enum Item {
+    Entry { body: Vec<u8> },
+    Asked { call: u64, repeat: Repeat, body: Vec<u8> },
+    Started { call: u64 },
+    Retried { call: u64 },
+    Finished { call: u64, body: Vec<u8> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Asked,
+    /// Started by this process.
+    Running,
+    /// Started before the last restart, with no result saved.
+    Interrupted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next { Run, Wait, Decide }
+
+/// A call that has no result yet.
+@derive(Eq, Show)
+pub struct Call {
+    pub id: u64,
+    pub repeat: Repeat,
+    pub state: State,
+    pub body: Vec<u8>,
+}
+
+/// What to do about `c` now.
+pub fn Call.next(c: Call) -> Next {
+    match c.state {
+        .Asked => .Run,
+        .Running => .Wait,
+        .Interrupted => if c.repeat == .Safe { .Run } else { .Decide },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Rows must arrive in order with none missing.
+    Gap { want: u64, got: u64 },
+    /// Written by a version of clot this one can't read.
+    Version { got: u32 },
+    Corrupt { at: u64 },
+    UnknownCall { call: u64 },
+    /// The call can't start: it is running, or it needs a decision first.
+    NotReady { call: u64 },
+    TooBig,
+}
+
+/// One atomic write: store `bytes` under `seq`, all of it or none of it.
+@derive(Eq, Show)
+pub struct Row {
+    pub seq: u64,
+    /// A snapshot replaces every row before it, so loading can begin here.
+    pub snapshot: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// Changes to save together.
+pub struct Draft {
+    priv items: Vec<Item>,
+    priv next_call: u64,
+}
+
+pub fn Draft.entry(mut d: Draft, body: [u8]) { d.items.push(.Entry { body: body.to_vec() }) }
+
+/// Asks for a call and returns its id.
+pub fn Draft.ask(mut d: Draft, repeat: Repeat, body: [u8]) -> u64 {
+    let call = d.next_call
+    d.next_call = call + 1
+    d.items.push(.Asked { call, repeat, body: body.to_vec() })
+    call
+}
+
+/// Save this before running the call, so a crash can't hide that it ran.
+pub fn Draft.start(mut d: Draft, call: u64) { d.items.push(.Started { call }) }
+
+/// Lets a call run again after it was interrupted.
+pub fn Draft.retry(mut d: Draft, call: u64) { d.items.push(.Retried { call }) }
+
+pub fn Draft.finish(mut d: Draft, call: u64, body: [u8]) { d.items.push(.Finished { call, body: body.to_vec() }) }
+
+pub struct Clot {
+    priv next_seq: u64,
+    priv next_call: u64,
+    priv calls: Vec<Call>,
+    priv base: Option<Vec<u8>>,
+    priv items: Vec<Item>,
+}
+
+pub fn Clot.new() -> Clot { Clot { next_seq: 0, next_call: 0, calls: [], base: .None, items: [] } }
+
+/// The caller's state from the newest snapshot, if there is one.
+pub fn Clot.base(c: Clot) -> Option<Vec<u8>> { c.base.clone() }
+
+/// Everything saved since the newest snapshot, oldest first.
+pub fn Clot.items(c: Clot) -> [Item] { c.items.view_of() }
+
+/// Calls with no result yet, oldest first.
+pub fn Clot.calls(c: Clot) -> [Call] { c.calls.view_of() }
+
+pub fn Clot.next_seq(c: Clot) -> u64 { c.next_seq }
+
+pub fn Clot.draft(c: Clot) -> Draft { Draft { items: [], next_call: c.next_call } }
+
+/// Checks `d` and encodes it. The state doesn't change until [[Clot.saved]].
+pub fn Clot.row(c: Clot, d: Draft) -> Row fails { Error } {
+    let calls = c.calls.clone()
+    let next_call = c.next_call
+    for item in d.items { apply(mut calls, mut next_call, item, .Running)? }
+    Row { seq: c.next_seq, snapshot: false, bytes: encode_batch(d.items)? }
+}
+
+/// A row that stands in for everything so far. `body` is the caller's own state.
+pub fn Clot.snapshot(c: Clot, body: [u8]) -> Row fails { Error } {
+    Row { seq: c.next_seq, snapshot: true, bytes: encode_snapshot(c.next_call, c.calls, body)? }
+}
+
+/// Call this once `row` is stored for good.
+pub fn Clot.saved(mut c: Clot, row: Row) fails { Error } { accept(mut c, row.seq, row.bytes, .Running)? }
+
+/// Replays one stored row. Begin with the newest snapshot, or with row 0. On failure the state
+/// stays as it was.
+pub fn Clot.load(mut c: Clot, seq: u64, bytes: [u8]) fails { Error } { accept(mut c, seq, bytes, .Interrupted)? }
+
+priv fn accept(mut c: Clot, seq: u64, bytes: [u8], started: State) fails { Error } {
+    let row = decode(bytes)?
+    let fresh = c.next_seq == 0 && row is .Snapshot
+    if seq != c.next_seq && !fresh { fail .Gap { want: c.next_seq, got: seq } }
+    if seq == 0xffff_ffff_ffff_ffff { fail .TooBig }
+    match move row {
+        .Snapshot { next_call, calls, body } => {
+            // A live snapshot must not turn running calls into interrupted ones.
+            if started == .Interrupted {
+                c.calls = calls
+                c.next_call = next_call
+            }
+            c.base = .Some(body)
+            c.items = []
+        }
+        .Batch { items } => {
+            let calls = c.calls.clone()
+            let next_call = c.next_call
+            for item in items { apply(mut calls, mut next_call, item, started)? }
+            c.calls = calls
+            c.next_call = next_call
+            for item in move items { c.items.push(item) }
+        }
+    }
+    c.next_seq = seq + 1
+}
+
+priv fn find(calls: Vec<Call>, id: u64) -> u64 fails { Error } {
+    for i in 0..calls.len() { if calls[i].id == id { return i } }
+    fail .UnknownCall { call: id }
+}
+
+priv fn apply(mut calls: Vec<Call>, mut next_call: u64, item: Item, started: State) fails { Error } {
+    match item {
+        .Entry { .. } => {}
+        .Asked { call, repeat, body } => {
+            if call != next_call || call == 0xffff_ffff_ffff_ffff { fail .UnknownCall { call } }
+            next_call = call + 1
+            calls.push(Call { id: call, repeat, state: .Asked, body: body.clone() })
+        }
+        .Started { call } => {
+            let i = find(calls, call)?
+            if calls[i].next() != .Run { fail .NotReady { call } }
+            calls[i].state = started
+        }
+        .Retried { call } => {
+            let i = find(calls, call)?
+            calls[i].state = .Asked
+        }
+        .Finished { call, .. } => {
+            let i = find(calls, call)?
+            let _ = calls.remove(i) ?? fail .UnknownCall { call }
+        }
+    }
+}

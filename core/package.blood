@@ -1,0 +1,6 @@
+/// `clot`: crash-safe history for long-running work. No I/O, no clock, no C: rows in, rows out.
+Package {
+    name: "clot"
+    version: "0.1.0"
+    caps: []
+}

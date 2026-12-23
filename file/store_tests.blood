@@ -1,0 +1,165 @@
+namespace clot.file
+
+priv fn add(mut s: Store, text: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let d = s.history().draft()
+    d.entry(std.bytes.of_str(text))
+    s.commit(d)?
+}
+
+/// Every entry ever saved, whether it is in the snapshot or after it.
+priv fn texts(s: Store) -> str {
+    let out = ""
+    if s.history().base() is .Some(b) { out.push(std.text.from_utf8_lossy(b)) }
+    for item in s.history().items() {
+        if item is .Entry { body } { out.push(std.text.from_utf8_lossy(body)) }
+    }
+    out
+}
+
+/// Adds a, b, c, snapshots, then adds d and e. Returns what was confirmed before anything failed.
+priv fn work(dir: str) -> str needs { std.sys.Fs } {
+    let done = ""
+    let opened = try { Option.Some(Store.open(dir)?) } catch { _ => .None }
+    let .Some(s) = move opened else { return done }
+    try {
+        for t in ["a", "b", "c"] { add(mut s, t)?; done.push(t) }
+        let state = texts(s)
+        s.snapshot(std.bytes.of_str(state))?
+        for t in ["d", "e"] { add(mut s, t)?; done.push(t) }
+    } catch { _ => {} }
+    s.close()
+    done
+}
+
+test "history is there after reopening" {
+    provide { std.sys.MemFs } {
+        assert work("/h") == "abcde"
+        let s = Store.open("/h")?
+        assert texts(s) == "abcde"
+        assert s.history().items().len() == 2
+        assert s.torn() == 0
+        s.close()
+    }
+}
+
+test "a second open is refused until the first closes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let s = Store.open("/h")?
+            let busy = try { let again = Store.open("/h")?; again.close(); false } catch { Unusable.Busy => true, _ => false }
+            assert busy
+            s.close()
+            let again = Store.open("/h")?
+            again.close()
+        }
+    }
+}
+
+priv fn read_back(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    let got = texts(s)
+    s.close()
+    got
+}
+
+priv fn add_one(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    defer s.close()
+    add(mut s, text)?
+}
+
+/// Fails disk operation number `op`, cuts the power, and checks what comes back.
+priv fn survives(op: u64, seed: u64, faults: std.sim.SimFsFaults) -> bool needs { std.sim.Disk } {
+    std.sim.Disk.faults(faults)
+    let done = ""
+    provide { std.sys.SimFs } { done = work("/h") }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sim.Disk.crash(seed * 1000 + op)
+    provide { std.sys.SimFs } {
+        try {
+            let got = read_back("/h")?
+            // Everything confirmed is there, in order, and at most the one unconfirmed write more.
+            let ok = got.starts_with(done) && "abcde".starts_with(got) && got.len() <= done.len() + 1
+            add_one("/h", "!")?
+            ok && read_back("/h")? == "$got!"
+        } catch { _ => false }
+    }
+}
+
+test "no confirmed write is lost when any write or sync fails and the power goes" {
+    for seed in 0..16u64 {
+        for op in 0..40u64 {
+            provide { std.sim.SimDisk } { assert survives(op, seed, std.sim.SimFsFaults { eio_at: op, space: 0, subsector_tear: seed % 2 == 1 }) }
+        }
+    }
+}
+
+test "the same holds for short writes and failed directory operations" {
+    for seed in 0..16u64 {
+        for op in 1..40u64 {
+            provide { std.sim.SimDisk } { assert survives(op, seed, std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: op }) }
+            provide { std.sim.SimDisk } { assert survives(op, seed, std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: op, drop_dirty_on_sync_eio: true }) }
+        }
+    }
+}
+
+/// Fails one disk operation, restarts the program with the power still on, then cuts the power.
+/// What the restarted program was shown, and what it then saved, must both still be there.
+priv fn survives_restart(seed: u64, faults: std.sim.SimFsFaults, save_more: bool) -> bool needs { std.sim.Disk } {
+    std.sim.Disk.faults(faults)
+    provide { std.sys.SimFs } { let _ = work("/h") }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let shown = ""
+    provide { std.sys.SimFs } {
+        let ok = try {
+            shown = read_back("/h")?
+            if save_more { add_one("/h", "!")?; shown.push("!") }
+            true
+        } catch { _ => false }
+        if !ok { return false }
+    }
+    std.sim.Disk.crash(seed)
+    provide { std.sys.SimFs } { try { read_back("/h")? == shown } catch { _ => false } }
+}
+
+test "what a restarted program was shown survives a later power cut" {
+    for seed in 0..16u64 {
+        for op in 1..40u64 {
+            for more in [false, true] {
+                provide { std.sim.SimDisk } { assert survives_restart(seed, std.sim.SimFsFaults { eio_at: op, space: 0 }, more) }
+                provide { std.sim.SimDisk } { assert survives_restart(seed, std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: op }, more) }
+            }
+        }
+    }
+}
+
+test "a store refuses to go on after a failed write" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            add_one("/h", "a")?
+            let s = Store.open("/h")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert !(try { add(mut s, "b")?; true } catch { _ => false })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let refused = try { add(mut s, "c")?; false } catch { Unusable.Failed => true, _ => false }
+            s.close()
+            assert refused
+        }
+    }
+}
+
+test "opening cuts an unfinished write off the file" {
+    provide { std.sys.MemFs } {
+        add_one("/h", "a")?
+        let path = "/h/00000000000000000000.clot"
+        let whole = std.sys.Fs.read(path)?
+        let torn = whole.clone()
+        for _ in 0..500 { torn.push(7) }
+        std.sys.Fs.write(path, torn)?
+        let s = Store.open("/h")?
+        let cut = s.torn()
+        s.close()
+        assert cut == 500
+        assert std.sys.Fs.read(path)? == whole
+    }
+}

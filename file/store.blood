@@ -1,0 +1,51 @@
+/// A [[clot.Clot]] kept in a folder.
+namespace clot.file
+
+pub linear struct Store {
+    priv log: Log,
+    priv history: clot.Clot,
+    /// The disk and `history` may disagree.
+    priv failed: bool,
+}
+
+/// Opens the history in `dir`, making the folder if needed. A write the last run didn't finish
+/// is cut off; damage anywhere else fails.
+pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let log = Log.open(dir)?
+    errdefer log.close()
+    let history = clot.Clot.new()
+    for row in log.take_rows() { history.load(row.seq, row.bytes)? }
+    Store { log, history, failed: false }
+}
+
+/// The saved state. Start a [[clot.Draft]] from it with `draft()`.
+pub fn Store.history(s: Store) -> view clot.Clot { s.history }
+
+/// Bytes of an unfinished write that opening cut off.
+pub fn Store.torn(s: Store) -> u64 { s.log.torn() }
+
+/// Saves `d`. When this returns, it survives a power cut.
+pub fn Store.commit(mut s: Store, d: clot.Draft) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    if s.failed { fail .Failed }
+    let row = s.history.row(d)?
+    s.keep(row)?
+}
+
+fn Store.keep(mut s: Store, row: clot.Row) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    s.failed = true
+    s.log.append(row)?
+    s.history.saved(row)?
+    s.failed = false
+}
+
+/// Saves the caller's own state in place of everything so far, in a new file.
+pub fn Store.snapshot(mut s: Store, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    if s.failed { fail .Failed }
+    let row = s.history.snapshot(body)?
+    s.keep(row)?
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { log, .. } = move s
+    log.close()
+}

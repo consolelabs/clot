@@ -1,0 +1,49 @@
+namespace clot.file
+
+/// Opens `dir`, appends a row for each text (`!` makes a snapshot), and returns the rows it found.
+priv fn visit(dir: str, mut c: clot.Clot, texts: [str]) -> Vec<clot.Row> needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let l = Log.open(dir)?
+    defer l.close()
+    let found = l.take_rows()
+    for text in texts {
+        let d = c.draft()
+        d.entry(std.bytes.of_str(text))
+        let row = if text == "!" { c.snapshot(b"all of it")? } else { c.row(d)? }
+        l.append(row)?
+        c.saved(row)?
+    }
+    found
+}
+
+priv fn torn(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let l = Log.open(dir)?
+    defer l.close()
+    l.torn()
+}
+
+test "rows come back in order, without an unfinished one" {
+    provide { std.sys.MemFs } {
+        let c = clot.Clot.new()
+        visit("/l", mut c, ["a", "b"])?
+        let path = "/l/00000000000000000000.clot"
+        let bytes = std.sys.Fs.read(path)?
+        for _ in 0..9 { bytes.push(7) }
+        std.sys.Fs.write(path, bytes)?
+        assert torn("/l")? == 9
+        assert torn("/l")? == 0
+        let rows = visit("/l", mut c, ["c"])?
+        assert rows.len() == 2
+        assert rows[0].seq == 0 && rows[1].seq == 1
+        assert visit("/l", mut c, [])?.len() == 3
+    }
+}
+
+test "after a snapshot only it and later rows are read" {
+    provide { std.sys.MemFs } {
+        let c = clot.Clot.new()
+        visit("/l", mut c, ["a", "!", "b"])?
+        let rows = visit("/l", mut c, [])?
+        assert rows.len() == 2
+        assert rows[0].snapshot && !rows[1].snapshot
+    }
+}

@@ -1,0 +1,90 @@
+# Architecture
+
+`clot` splits the work in two. The core knows the rules and touches nothing. A host owns the storage.
+
+```mermaid
+flowchart LR
+  app[Your program] -->|draft| core[clot<br>rules, no I/O]
+  core -->|row of bytes| host[Host<br>clot.file, IndexedDB, ...]
+  host -->|stored| disk[(Storage)]
+  host -->|saved| core
+  disk -->|load, after a restart| core
+```
+
+## Saving
+
+```mermaid
+sequenceDiagram
+  participant P as Your program
+  participant C as clot
+  participant S as Storage
+  P->>C: draft, then row(draft)
+  C-->>P: a row of bytes. Nothing has changed yet
+  P->>S: store the row
+  S-->>P: stored for good
+  P->>C: saved(row)
+  Note over C: Now it shows in the state
+```
+
+The order is the whole idea. If the program dies before the row is stored, it never happened. If it dies after,
+the next start loads it. `Store` in `clot.file` does all of this inside `commit`.
+
+## Calls
+
+A call is something the program does outside its own history, such as running a command. Each one is marked when
+it's asked for:
+
+- `.Safe`: doing it twice does no harm.
+- `.Once`: doing it twice might.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Asked: ask
+  Asked --> Running: start
+  Running --> [*]: finish
+  Running --> Interrupted: the program restarts
+  Interrupted --> Asked: retry
+  Interrupted --> [*]: finish
+```
+
+`next()` turns that into one answer:
+
+| State | `.Safe` | `.Once` |
+| --- | --- | --- |
+| Asked | `Run` | `Run` |
+| Running | `Wait` | `Wait` |
+| Interrupted | `Run` | `Decide` |
+
+Save `start` before running a call. Otherwise a crash could hide that it ran.
+
+## Snapshots
+
+A snapshot is a row that stands in for every row before it. Its body is your program's own state, and it carries
+the calls that are still open. Loading can start from the newest one.
+
+## In a folder
+
+`clot.file` starts a new file at each snapshot, named after the snapshot's row number:
+
+```text
+history/
+  00000000000000000000.clot   rows 0 to 41
+  00000000000000000042.clot   a snapshot, then rows 43 and up
+  lock                        held while the folder is open
+```
+
+- **Opening** takes the lock, reads the newest file, cuts off an unfinished last write, and flushes the file and
+  the folder.
+- **Saving** adds one row at the end and flushes the drive. On macOS that is `F_FULLFSYNC`, since `fsync` alone
+  doesn't promise to reach the disk there.
+- **After a failed write** the store refuses to go on, because what reached the disk is unknown. Open it again.
+
+## Write your own storage
+
+1. Load the stored rows in order with `load(seq, bytes)`, from the newest snapshot or from row 0.
+2. Build a `Draft` with `draft()` and turn it into a row with `row(draft)`.
+3. Store `row.bytes` under `row.seq`, all of it or none of it.
+4. Once it's stored for good, call `saved(row)`.
+
+If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. See
+[Format](format.md). For a real example, [leech](https://github.com/phucledien/leech) does this with IndexedDB.

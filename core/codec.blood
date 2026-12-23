@@ -1,0 +1,121 @@
+/// How rows look as bytes. Every read is checked, so bad input is an [[Error]] and never a trap.
+namespace clot
+
+priv const ROW_VERSION: u8 = 1
+
+priv enum Decoded {
+    Batch { items: Vec<Item> },
+    Snapshot { next_call: u64, calls: Vec<Call>, body: Vec<u8> },
+}
+
+priv fn put_body(mut out: Vec<u8>, body: [u8]) fails { Error } {
+    if body.len() > 0x7fff_ffff { fail .TooBig }
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn repeat_byte(r: Repeat) -> u8 { match r { .Safe => 0, .Once => 1 } }
+
+priv fn encode_batch(items: Vec<Item>) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = [ROW_VERSION, 0]
+    for item in items {
+        match item {
+            .Entry { body } => { out.push(0); put_body(mut out, body)? }
+            .Asked { call, repeat, body } => {
+                out.push(1)
+                out.push_u64_le(call)
+                out.push(repeat_byte(repeat))
+                put_body(mut out, body)?
+            }
+            .Started { call } => { out.push(2); out.push_u64_le(call) }
+            .Retried { call } => { out.push(3); out.push_u64_le(call) }
+            .Finished { call, body } => { out.push(4); out.push_u64_le(call); put_body(mut out, body)? }
+        }
+    }
+    out
+}
+
+priv fn encode_snapshot(next_call: u64, calls: Vec<Call>, body: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = [ROW_VERSION, 1]
+    out.push_u64_le(next_call)
+    put_body(mut out, body)?
+    for c in calls {
+        out.push_u64_le(c.id)
+        out.push(repeat_byte(c.repeat))
+        out.push(if c.state == .Asked { 0 } else { 1 })
+        put_body(mut out, c.body)?
+    }
+    out
+}
+
+priv fn get_body(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let at = r.pos()
+    let .Some(n) = r.u32_le() else { fail .Corrupt { at } }
+    let .Some(body) = r.take(n.to_u64()) else { fail .Corrupt { at } }
+    body.to_vec()
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let at = r.pos()
+    let .Some(x) = r.u64_le() else { fail .Corrupt { at } }
+    x
+}
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let at = r.pos()
+    let .Some(x) = r.u8() else { fail .Corrupt { at } }
+    x
+}
+
+priv fn get_repeat(mut r: std.bytes.Reader) -> Repeat fails { Error } {
+    let at = r.pos()
+    match get_u8(mut r)? { 0 => .Safe, 1 => .Once, _ => fail .Corrupt { at } }
+}
+
+priv fn decode(bytes: [u8]) -> Decoded fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let version = get_u8(mut r)?
+    if version != ROW_VERSION { fail .Version { got: version.to_u32() } }
+    let kind = get_u8(mut r)?
+    if kind == 0 {
+        let items: Vec<Item> = []
+        while !r.is_empty() { items.push(get_item(mut r)?) }
+        return .Batch { items }
+    }
+    if kind != 1 { fail .Corrupt { at: 1 } }
+    let next_call = get_u64(mut r)?
+    let body = get_body(mut r)?
+    let calls: Vec<Call> = []
+    let floor: u64 = 0
+    while !r.is_empty() {
+        let at = r.pos()
+        let id = get_u64(mut r)?
+        // Ids only go up and stay below next_call.
+        if id < floor || id >= next_call { fail .Corrupt { at } }
+        floor = id + 1
+        let repeat = get_repeat(mut r)?
+        let flag_at = r.pos()
+        let state: State = match get_u8(mut r)? { 0 => .Asked, 1 => .Interrupted, _ => fail .Corrupt { at: flag_at } }
+        calls.push(Call { id, repeat, state, body: get_body(mut r)? })
+    }
+    .Snapshot { next_call, calls, body }
+}
+
+priv fn get_item(mut r: std.bytes.Reader) -> Item fails { Error } {
+    let at = r.pos()
+    match get_u8(mut r)? {
+        0 => .Entry { body: get_body(mut r)? },
+        1 => {
+            let call = get_u64(mut r)?
+            let repeat = get_repeat(mut r)?
+            .Asked { call, repeat, body: get_body(mut r)? }
+        }
+        2 => .Started { call: get_u64(mut r)? },
+        3 => .Retried { call: get_u64(mut r)? },
+        4 => {
+            let call = get_u64(mut r)?
+            .Finished { call, body: get_body(mut r)? }
+        }
+        _ => fail .Corrupt { at },
+    }
+}

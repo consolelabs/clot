@@ -1,0 +1,83 @@
+/// Rows in one stream of bytes, for storage that has no rows of its own, such as a file:
+/// `"CLOT" version:u32`, then `length:u32 crc32c:u32 seq:u64 bytes` for each row.
+namespace clot
+
+priv const FILE_VERSION: u32 = 1
+pub const STREAM_HEADER_LEN: u64 = 8
+priv const FRAME_HEADER_LEN: u64 = 16
+
+pub struct Scan {
+    pub rows: Vec<Row>,
+    /// Where the good rows end. Cut the stream here before adding to it.
+    pub end: u64,
+    /// Bytes after `end`, left by a write that never finished.
+    pub torn: u64,
+}
+
+pub fn stream_header() -> Vec<u8> {
+    let out = std.bytes.of_str("CLOT")
+    out.push_u32_le(FILE_VERSION)
+    out
+}
+
+pub fn push_frame(mut out: Vec<u8>, row: Row) fails { Error } {
+    if row.bytes.len() > 0x7fff_ffff { fail .TooBig }
+    out.push_u32_le(row.bytes.len().to_u32())
+    out.push_u32_le(checksum(row.seq, row.bytes))
+    out.push_u64_le(row.seq)
+    out.append_copy(row.bytes)
+}
+
+priv fn checksum(seq: u64, bytes: [u8]) -> u32 {
+    let head: Vec<u8> = []
+    head.push_u64_le(seq)
+    std.hash.crc32c_from(std.hash.crc32c(head), bytes)
+}
+
+@derive(Copy)
+priv struct Frame { seq: u64, from: u64, to: u64 }
+
+priv fn frame_at(bytes: [u8], at: u64) -> Option<Frame> {
+    let r = std.bytes.Reader.new(bytes)
+    r.skip(at)?
+    let len = r.u32_le()?
+    let crc = r.u32_le()?
+    let seq = r.u64_le()?
+    let from = r.pos()
+    let body = r.take(len.to_u64())?
+    if checksum(seq, body) != crc { return .None }
+    .Some(Frame { seq, from, to: from + len.to_u64() })
+}
+
+/// Reads every row in `bytes`. A bad stretch at the end is an unfinished write and lands in
+/// `torn`. A bad stretch with a good row after it is damage, and fails.
+pub fn scan(bytes: [u8]) -> Scan fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4) else { fail .Corrupt { at: 0 } }
+    if !std.bytes.eq(magic, b"CLOT") { fail .Corrupt { at: 0 } }
+    let .Some(version) = r.u32_le() else { fail .Corrupt { at: 4 } }
+    if version != FILE_VERSION { fail .Version { got: version } }
+    let rows: Vec<Row> = []
+    let at = STREAM_HEADER_LEN
+    while at < bytes.len() {
+        let .Some(f) = frame_at(bytes, at) else {
+            if good_row_after(bytes, at + 1, rows) { fail .Corrupt { at } }
+            break
+        }
+        let body = bytes[f.from..f.to]
+        rows.push(Row { seq: f.seq, snapshot: body.len() > 1 && body[1] == 1, bytes: body.to_vec() })
+        at = f.to
+    }
+    Scan { rows, end: at, torn: bytes.len() - at }
+}
+
+priv fn good_row_after(bytes: [u8], from: u64, rows: Vec<Row>) -> bool {
+    let last: u64 = if rows.is_empty() { 0 } else { rows[rows.len() - 1].seq }
+    for at in from..bytes.len() {
+        if bytes.len() - at < FRAME_HEADER_LEN { return false }
+        // Checking the number first keeps this from hashing at every offset.
+        let seq = std.bytes.load_u64_le(bytes, at + 8)
+        if seq >= last && seq - last <= 1_000_000 && frame_at(bytes, at) is .Some(_) { return true }
+    }
+    false
+}

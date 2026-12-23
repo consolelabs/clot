@@ -1,0 +1,190 @@
+namespace clot
+
+/// A host that dies right after its rows are stored: only `rows` survives.
+priv fn reopen(rows: Vec<Row>) -> Clot fails { Error } {
+    let c = Clot.new()
+    for row in rows { c.load(row.seq, row.bytes)? }
+    c
+}
+
+priv fn save(mut c: Clot, mut rows: Vec<Row>, d: Draft) fails { Error } {
+    let row = c.row(d)?
+    c.saved(row)?
+    rows.push(row)
+}
+
+test "nothing shows before its row is saved" {
+    let c = Clot.new()
+    let d = c.draft()
+    d.entry(b"hi")
+    let row = c.row(d)?
+    assert c.items().len() == 0
+    c.saved(row)?
+    assert c.items().len() == 1
+    assert c.next_seq() == 1
+}
+
+test "a call that never started runs after a restart" {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    let _ = d.ask(.Once, b"deploy")
+    save(mut c, mut rows, d)?
+    let back = reopen(rows)?
+    assert back.calls()[0].next() == .Run
+}
+
+test "an interrupted call runs again only when that is safe" {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    let read = d.ask(.Safe, b"read")
+    let deploy = d.ask(.Once, b"deploy")
+    d.start(read)
+    d.start(deploy)
+    save(mut c, mut rows, d)?
+    assert c.calls()[0].next() == .Wait
+    assert c.calls()[1].next() == .Wait
+
+    let back = reopen(rows)?
+    assert back.calls()[0].next() == .Run
+    assert back.calls()[1].next() == .Decide
+
+    let blocked = back.draft()
+    blocked.start(deploy)
+    assert (try back.row(blocked)) is .Err(.NotReady { .. })
+
+    let decided = back.draft()
+    decided.retry(deploy)
+    decided.start(deploy)
+    save(mut back, mut rows, decided)?
+    assert back.calls()[1].next() == .Wait
+}
+
+test "calls finish in any order and drop off the list" {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    let a = d.ask(.Safe, b"a")
+    let b = d.ask(.Safe, b"b")
+    d.start(a)
+    d.start(b)
+    d.finish(b, b"done")
+    save(mut c, mut rows, d)?
+    assert c.calls().len() == 1
+    assert c.calls()[0].id == a
+    let again = c.draft()
+    again.finish(b, b"twice")
+    assert (try c.row(again)) is .Err(.UnknownCall { .. })
+}
+
+test "loading from a snapshot gives the same calls as loading everything" {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    let a = d.ask(.Once, b"a")
+    d.start(a)
+    let _ = d.ask(.Safe, b"b")
+    save(mut c, mut rows, d)?
+    let snap = c.snapshot(b"state")?
+    c.saved(snap)?
+    // Still running here, though the snapshot can't know that after a restart.
+    assert c.calls()[0].next() == .Wait
+    let from_snap = Clot.new()
+    from_snap.load(snap.seq, snap.bytes)?
+    let all = reopen(rows)?
+    assert from_snap.calls()[0] == all.calls()[0]
+    assert from_snap.calls()[1] == all.calls()[1]
+    assert from_snap.next_seq() == 2
+    assert from_snap.base() is .Some(_)
+    let more = from_snap.draft()
+    assert more.ask(.Safe, b"c") == 2
+}
+
+test "a missing row is refused and changes nothing" {
+    let c = Clot.new()
+    let d = c.draft()
+    d.entry(b"x")
+    let row = c.row(d)?
+    assert (try c.load(5, row.bytes)) is .Err(.Gap { .. })
+    c.load(0, row.bytes)?
+    assert (try c.load(0, row.bytes)) is .Err(.Gap { .. })
+    assert c.items().len() == 1
+}
+
+/// Five rows covering every kind of item, and where each frame ends.
+priv fn sample() -> (Vec<u8>, Vec<u64>, Vec<Row>) fails { Error } {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    d.entry(b"hello")
+    let a = d.ask(.Once, b"deploy")
+    save(mut c, mut rows, d)?
+    let d = c.draft()
+    d.start(a)
+    save(mut c, mut rows, d)?
+    let d = c.draft()
+    d.retry(a)
+    save(mut c, mut rows, d)?
+    let snap = c.snapshot(b"state")?
+    c.saved(snap)?
+    rows.push(snap)
+    let d = c.draft()
+    d.finish(a, b"ok")
+    save(mut c, mut rows, d)?
+    let bytes = stream_header()
+    let ends: Vec<u64> = [bytes.len()]
+    for row in rows { push_frame(mut bytes, row)?; ends.push(bytes.len()) }
+    (bytes, ends, rows)
+}
+
+test "a stream cut at any byte gives back every whole row before the cut" {
+    let (bytes, ends, rows) = sample()?
+    for cut in STREAM_HEADER_LEN..=bytes.len() {
+        let got = scan(bytes[0..cut])?
+        let whole: u64 = 0
+        for i in 1..ends.len() { if ends[i] <= cut { whole = i } }
+        assert got.rows.len() == whole
+        assert got.end == ends[whole]
+        assert got.torn == cut - ends[whole]
+        for i in 0..whole { assert got.rows[i] == rows[i] }
+        let _ = reopen(got.rows)?
+    }
+    for cut in 0..STREAM_HEADER_LEN { assert (try scan(bytes[0..cut])) is .Err(_) }
+}
+
+test "a flipped bit is an error, or in the last row a torn write" {
+    let (bytes, ends, rows) = sample()?
+    let last = ends[ends.len() - 2]
+    for at in 0..bytes.len() {
+        for bit in 0..8u8 {
+            let bad = bytes.clone()
+            bad[at] = bad[at] ^ (1u8 << bit)
+            let result = try scan(bad)
+            match move result {
+                .Err { .. } => { assert at < last }
+                .Ok(got) => {
+                    assert at >= last
+                    assert got.rows.len() == rows.len() - 1
+                    assert got.torn > 0
+                }
+            }
+        }
+    }
+}
+
+test "damaged row bytes are refused without a trap" {
+    let (_, _, rows) = sample()?
+    for row in rows {
+        for at in 0..row.bytes.len() {
+            for bit in 0..8u8 {
+                let bad = row.bytes.clone()
+                bad[at] = bad[at] ^ (1u8 << bit)
+                let c = Clot.new()
+                let _ = try c.load(0, bad)
+            }
+            let c = Clot.new()
+            let _ = try c.load(0, row.bytes[0..at])
+        }
+    }
+}

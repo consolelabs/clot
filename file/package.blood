@@ -1,0 +1,7 @@
+/// `clot.file`: keeps a `clot` history in a folder on disk.
+Package {
+    name: "clot.file"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "clot" }]
+}

@@ -1,0 +1,100 @@
+/// Rows in a folder, for a host that keeps the history itself. [[Store]] is this plus a [[clot.Clot]].
+/// Each snapshot starts a new file, so opening reads only the newest one, and the older files stay
+/// behind as history.
+namespace clot.file
+
+@derive(Copy, Eq, Show)
+pub enum Unusable {
+    /// Something else has this folder open.
+    Busy,
+    /// An earlier write failed, so what reached the disk is unknown. Open the folder again.
+    Failed,
+}
+
+pub linear struct Log {
+    priv dir: str,
+    priv lock: std.os.Fd,
+    priv fd: std.os.Fd,
+    priv end: u64,
+    priv failed: bool,
+    priv torn: u64,
+    priv found: Vec<clot.Row>,
+}
+
+priv fn segment(dir: str, seq: u64) -> str {
+    let digits = "$seq"
+    let name = ""
+    for _ in digits.len()..20 { name.push("0") }
+    "$dir/$name$digits.clot"
+}
+
+/// The newest segment's path. Names are zero-padded, so the greatest name is the newest.
+priv fn newest(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let best = ""
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.len() == 25 && entry.name.ends_with(".clot") && entry.name > best { best = entry.name.clone() }
+    }
+    if best.is_empty() { .None } else { .Some("$dir/$best") }
+}
+
+priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .WouldBlock { fail Unusable.Busy }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    fd
+}
+
+/// Opens the rows in `dir`, making the folder if needed. A write the last run didn't finish is cut
+/// off; damage anywhere else fails.
+pub fn Log.open(dir: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = take_lock(dir)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if newest(dir)? is .None { std.sys.Fs.write_durable(segment(dir, 0), clot.stream_header(), .Stable)? }
+    let .Some(path) = newest(dir)? else { fail std.sys.IoError { kind: .NotFound, path: dir.clone() } }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let scan = clot.scan(std.sys.Fs.read(path)?)?
+    if scan.torn > 0 { std.sys.Fs.truncate(fd, scan.end)? }
+    // What we just read may still be only in memory, so flush it before anyone relies on it.
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    Log { dir: dir.clone(), lock, fd, end: scan.end, failed: false, torn: scan.torn, found: scan.rows }
+}
+
+/// The rows that were there when it was opened, oldest first. Gives them away, so call it once.
+pub fn Log.take_rows(mut l: Log) -> Vec<clot.Row> { std.mem.replace(mut l.found, []) }
+
+/// Bytes of an unfinished write that opening cut off.
+pub fn Log.torn(l: Log) -> u64 { l.torn }
+
+/// Saves `row`. When this returns, it survives a power cut.
+pub fn Log.append(mut l: Log, row: clot.Row) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    if l.failed { fail .Failed }
+    let bytes = if row.snapshot { clot.stream_header() } else { Vec.new<u8>() }
+    clot.push_frame(mut bytes, row)?
+    l.failed = true
+    if row.snapshot {
+        let path = segment(l.dir, row.seq)
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+        let old = std.mem.replace(mut l.fd, std.sys.Fs.open(path, .ReadWrite)?)
+        std.sys.Fs.close_quiet(move old)
+        l.end = bytes.len()
+    } else {
+        let _ = std.sys.Fs.write_at(l.fd, l.end, bytes)?
+        std.sys.Fs.sync(l.fd, .Stable)?
+        l.end = l.end + bytes.len()
+    }
+    l.failed = false
+}
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { lock, fd, .. } = move l
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.close_quiet(move lock)
+}
