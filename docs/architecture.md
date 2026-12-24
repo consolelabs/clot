@@ -90,4 +90,4 @@ history/
 4. Once it's stored for good, call `saved(row)`.
 
 If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. See
-[Format](format.md). For a real example, [leech](https://github.com/phucledien/leech) does this with IndexedDB.
+[Format](format.md). For a real example, [leech](https://github.com/consolelabs/leech) does this with IndexedDB.

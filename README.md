@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/phucledien/clot/tags"><img src="https://img.shields.io/github/v/tag/phucledien/clot?style=flat-square&amp;labelColor=0a0a0a&amp;color=dc1f3a&amp;label=version" alt="Latest version"></a>
+  <a href="https://github.com/consolelabs/clot/tags"><img src="https://img.shields.io/github/v/tag/consolelabs/clot?style=flat-square&amp;labelColor=0a0a0a&amp;color=dc1f3a&amp;label=version" alt="Latest version"></a>
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.19-dc1f3a?style=flat-square&amp;labelColor=0a0a0a" alt="Built with Blood 0.0.19"></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/core-no%20I%2FO-dc1f3a?style=flat-square&amp;labelColor=0a0a0a" alt="The core does no I/O"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&amp;labelColor=0a0a0a" alt="License: MIT"></a>
   <a href="#not-yet"><img src="https://img.shields.io/badge/status-early-6b6b6b?style=flat-square&amp;labelColor=0a0a0a" alt="Status: early"></a>
-  <a href="https://github.com/phucledien/clot/commits/main"><img src="https://img.shields.io/github/last-commit/phucledien/clot?style=flat-square&amp;labelColor=0a0a0a&amp;color=dc1f3a" alt="Last commit"></a>
+  <a href="https://github.com/consolelabs/clot/commits/main"><img src="https://img.shields.io/github/last-commit/consolelabs/clot?style=flat-square&amp;labelColor=0a0a0a&amp;color=dc1f3a" alt="Last commit"></a>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/format.md">Format</a> ·
   <a href="#speed">Speed</a> ·
-  <a href="https://github.com/phucledien/leech">leech, an agent built on it</a>
+  <a href="https://github.com/consolelabs/leech">leech, an agent built on it</a>
 </p>
 
 `clot` keeps the history of agents and other long-running work, in [Blood](https://blood-lang.org). Save what
@@ -30,8 +30,8 @@ happened, and after a crash it tells you what is left to do.
 ## Quick start
 
 ```sh
-blood pkg add github:phucledien/clot@v0.2.0 --path core --name clot
-blood pkg add github:phucledien/clot@v0.2.0 --path file --name clot.file --caps Fs
+blood pkg add github:consolelabs/clot@v0.2.0 --path core --name clot
+blood pkg add github:consolelabs/clot@v0.2.0 --path file --name clot.file --caps Fs
 ```
 
 ```blood
@@ -65,7 +65,7 @@ s.commit(d)?
 then run it again:
 
 ```sh
-git clone https://github.com/phucledien/clot && cd clot
+git clone https://github.com/consolelabs/clot && cd clot
 blood run deploy.main
 ```
 
@@ -114,7 +114,7 @@ To store rows somewhere else, use `clot` directly: see [Write your own storage](
 
 ## Speed
 
-[leech's benchmark](https://github.com/phucledien/leech/tree/main/bench) runs an agent on `clot.file`. On an Apple M1 Pro:
+[leech's benchmark](https://github.com/consolelabs/leech/tree/main/bench) runs an agent on `clot.file`. On an Apple M1 Pro:
 
 | | |
 | --- | ---: |
