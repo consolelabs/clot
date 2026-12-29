@@ -1,0 +1,216 @@
+namespace clot.file
+
+/// A session is random in real use. Here each open gets the next number.
+priv fn seal(key: u8, mut n: u8) -> clot.Seal {
+    n = n + 1
+    clot.Seal.new([key; 32], [n; 16])
+}
+
+priv fn read_with(dir: str, key: u8, mut n: u8) -> str needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open_encrypted(dir, seal(key, mut n))?
+    let got = texts(s)
+    s.close()
+    got
+}
+
+priv fn holds(bytes: [u8], text: str) -> bool {
+    let want = std.bytes.of_str(text)
+    for at in 0..bytes.len() {
+        if bytes.len() - at >= want.len() && std.bytes.eq(bytes[at..at + want.len()], want) { return true }
+    }
+    false
+}
+
+priv fn add_with(dir: str, key: u8, mut n: u8, text: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open_encrypted(dir, seal(key, mut n))?
+    defer s.close()
+    add(mut s, text)?
+}
+
+/// Whether any history file in `dir` has `text` in it.
+priv fn visible(dir: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in segments(dir)? { if holds(std.sys.Fs.read("$dir/$name")?, text) { return true } }
+    false
+}
+
+/// Three files' worth: "aaaa", then "bbbb", then "cccc", with a snapshot between each.
+priv fn fill(move s: Store) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    defer s.close()
+    add(mut s, "aaaa")?
+    s.snapshot(b"aaaa")?
+    add(mut s, "bbbb")?
+    s.snapshot(b"aaaabbbb")?
+    add(mut s, "cccc")?
+}
+
+test "an encrypted folder reads back, and none of it is readable on the disk" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        fill(Store.open_encrypted("/h", seal(1, mut n))?)?
+        assert read_with("/h", 1, mut n)? == "aaaabbbbcccc"
+        for text in ["aaaa", "bbbb", "cccc"] { assert !visible("/h", text)? }
+        for name in segments("/h")? { assert std.sys.Fs.read("/h/$name")?[4] == 2 }
+    }
+}
+
+test "a wrong key or none is refused and changes nothing, even after an unfinished write" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        add_with("/h", 1, mut n, "aaaa")?
+        let path = "/h/00000000000000000000.clot"
+        let bytes = std.sys.Fs.read(path)?
+        for _ in 0..9 { bytes.push(7) }
+        std.sys.Fs.write(path, bytes)?
+        assert try { let _ = read_with("/h", 2, mut n)?; false } catch { clot.Error.WrongKey => true, _ => false }
+        assert try { let _ = read_back("/h")?; false } catch { clot.Error.Locked => true, _ => false }
+        assert std.sys.Fs.read(path)? == bytes
+        assert read_with("/h", 1, mut n)? == "aaaa"
+    }
+}
+
+test "a plain folder with rows is refused when a key is given" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        add_one("/h", "aaaa")?
+        assert try { let _ = read_with("/h", 1, mut n)?; false } catch { clot.Error.NotEncrypted => true, _ => false }
+        assert read_back("/h")? == "aaaa"
+    }
+}
+
+test "an empty plain folder can start being encrypted" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        let s = Store.open("/h")?
+        s.close()
+        add_with("/h", 1, mut n, "aaaa")?
+        assert read_with("/h", 1, mut n)? == "aaaa" && !visible("/h", "aaaa")?
+        assert std.sys.Fs.read("/h/00000000000000000000.clot")?[4] == 2
+    }
+}
+
+test "encrypting, changing the key and decrypting keep every file" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        fill(Store.open("/h")?)?
+        let before: Vec<Vec<u8>> = []
+        for name in segments("/h")? { before.push(std.sys.Fs.read("/h/$name")?) }
+        assert change_key("/h", .None, .Some(seal(1, mut n)))? == 3
+        assert !visible("/h", "aaaa")? && !visible("/h", "bbbb")? && !visible("/h", "cccc")?
+        assert read_with("/h", 1, mut n)? == "aaaabbbbcccc"
+        // Again does nothing, and a wrong old key changes nothing.
+        assert change_key("/h", .None, .Some(seal(1, mut n)))? == 0
+        assert !(try { let _ = change_key("/h", .Some(seal(3, mut n)), .Some(seal(2, mut n)))?; true } catch { _ => false })
+        assert change_key("/h", .Some(seal(1, mut n)), .Some(seal(2, mut n)))? == 3
+        assert !(try { let _ = read_with("/h", 1, mut n)?; true } catch { _ => false })
+        assert read_with("/h", 2, mut n)? == "aaaabbbbcccc"
+        assert change_key("/h", .Some(seal(2, mut n)), .None)? == 3
+        let after: Vec<Vec<u8>> = []
+        for name in segments("/h")? { after.push(std.sys.Fs.read("/h/$name")?) }
+        assert after == before
+    }
+}
+
+test "changing the key can be cut short at any point and finished later" {
+    let cut_short: u64 = 0
+    for seed in 0..8u64 {
+        for op in 0..40u64 {
+            for on_folder in [false, true] {
+                provide { std.sim.SimDisk } {
+                    let n: u8 = 0
+                    provide { std.sys.SimFs } {
+                        fill(Store.open_encrypted("/h", seal(1, mut n))?)?
+                    }
+                    std.sim.Disk.faults(if on_folder { std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: op } } else { std.sim.SimFsFaults { eio_at: op, space: 0 } })
+                    let done = false
+                    provide { std.sys.SimFs } { done = try { change_key("/h", .Some(seal(1, mut n)), .Some(seal(2, mut n)))? == 3 } catch { _ => false } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.sim.Disk.crash(seed * 1000 + op)
+                    provide { std.sys.SimFs } {
+                        if !done {
+                            cut_short = cut_short + 1
+                            // One of the two keys opens it, with everything there.
+                            let old = try { read_with("/h", 1, mut n)? } catch { _ => read_with("/h", 2, mut n)? }
+                            assert old == "aaaabbbbcccc"
+                            let _ = change_key("/h", .Some(seal(1, mut n)), .Some(seal(2, mut n)))?
+                        }
+                        assert read_with("/h", 2, mut n)? == "aaaabbbbcccc" && files("/h")? == 3
+                    }
+                }
+            }
+        }
+    }
+    assert cut_short > 0
+}
+
+test "no confirmed write is lost in an encrypted folder when any operation fails and the power goes" {
+    for seed in 0..8u64 {
+        for op in 0..40u64 {
+            provide { std.sim.SimDisk } {
+                let n: u8 = 0
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: op, space: 0, subsector_tear: seed % 2 == 1 })
+                let done = ""
+                provide { std.sys.SimFs } {
+                    let opened = try { Option.Some(Store.open_encrypted("/h", seal(1, mut n))?) } catch { _ => .None }
+                    if move opened is .Some(s) {
+                        try {
+                            for t in ["a", "b"] { add(mut s, t)?; done.push(t) }
+                            s.snapshot(b"ab")?
+                            for t in ["c", "d"] { add(mut s, t)?; done.push(t) }
+                        } catch { _ => {} }
+                        s.close()
+                    }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                std.sim.Disk.crash(seed * 1000 + op)
+                provide { std.sys.SimFs } {
+                    let got = read_with("/h", 1, mut n)?
+                    assert got.starts_with(done) && "abcd".starts_with(got) && got.len() <= done.len() + 1
+                }
+            }
+        }
+    }
+}
+
+/// An encrypted file as it was first written: key bytes all 1, sessions 1 and 2. Like the version 1
+/// samples, never change it.
+priv const SEALED: [str; 1] = ["434c4f5402000000340000007cccc0ec00000000000000000200020101010101010101010101010101010100000000000000001b3bae41b83ca3eb56874657e343f78e8273564549a35eea6334000000d0a40b130100000000000000020002020202020202020202020202020202020000000000000000e26b7d0011c03b46fbb5f5ff760c0c5f5e94bb7da0e0d22c91"]
+
+test "an encrypted version 2 file opens, and this version writes the same bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write(FIRST_NAME, sample(SEALED))?
+        let n: u8 = 9
+        assert read_with("/h", 1, mut n)? == "aaaabbbb"
+        let m: u8 = 0
+        add_with("/new", 1, mut m, "aaaa")?
+        add_with("/new", 1, mut m, "bbbb")?
+        assert std.enc.hex_str(std.sys.Fs.read("/new/00000000000000000000.clot")?.view_of()) == SEALED[0]
+    }
+}
+
+test "a folder with plain and compressed rows can be encrypted, and goes back to the same bytes" {
+    provide { std.sys.MemFs } {
+        let long = "again and again and again and again and again and again"
+        let s = Store.open("/h")?
+        pack_some(move s, long)?
+        let n: u8 = 0
+        let path = "/h/00000000000000000000.clot"
+        let before = std.sys.Fs.read(path)?
+        assert change_key("/h", .None, .Some(seal(1, mut n)))? == 1
+        assert !visible("/h", "aaaa")? && !visible("/h", "again")?
+        // Compressing still works on it, and so does reading both kinds.
+        let s = Store.open_encrypted("/h", seal(1, mut n))?
+        pack_some(move s, long)?
+        assert read_with("/h", 1, mut n)? == "aaaa${long}aaaa$long"
+        assert change_key("/h", .Some(seal(1, mut n)), .None)? == 1
+        assert std.sys.Fs.read(path)?[0..before.len()].to_vec() == before
+        assert read_back("/h")? == "aaaa${long}aaaa$long"
+    }
+}
+
+priv fn pack_some(move s: Store, long: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    defer s.close()
+    add(mut s, "aaaa")?
+    s.set_pack(true)
+    add(mut s, long)?
+}

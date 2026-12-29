@@ -62,6 +62,12 @@ pub enum Error {
     UnknownCall { call: u64 },
     /// The call can't start: it is running, or it needs a decision first.
     NotReady { call: u64 },
+    /// It's encrypted, and no key was given.
+    Locked,
+    /// A key was given, but this isn't encrypted.
+    NotEncrypted,
+    /// The key is wrong, or someone changed the row. There is no telling which.
+    WrongKey,
     TooBig,
 }
 

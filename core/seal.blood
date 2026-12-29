@@ -1,0 +1,100 @@
+/// Rows encrypted with a key the host brings. `clot` never makes, stores or recovers a key.
+///
+/// Each row is sealed with ChaCha20-Poly1305 (RFC 8439). Its key comes from the host's key and a random
+/// session id through HKDF-SHA256 (RFC 5869), and its nonce is a counter that starts at 0 in each session.
+namespace clot
+
+pub const KEY_LEN: u64 = 32
+pub const SESSION_LEN: u64 = 16
+priv const COUNT_LEN: u64 = 8
+priv const LABEL: str = "clot row version 2"
+
+/// Encrypts and decrypts rows. Make a new one each time the history is opened.
+pub struct Seal {
+    priv key: [u8; 32],
+    priv session: [u8; 16],
+    priv row_key: [u8; 32],
+    priv count: u64,
+    /// The session whose key was worked out last while reading, since rows of one session sit together.
+    priv seen: [u8; 16],
+    priv seen_key: [u8; 32],
+}
+
+/// `session` must be fresh from a secure random source every time, such as `std.sys.Random`. Using one
+/// twice with the same key gives the contents away.
+pub fn Seal.new(key: [u8; 32], session: [u8; 16]) -> Seal {
+    let row_key = session_key(key, session)
+    Seal { key, session, row_key, count: 0, seen: session, seen_key: row_key }
+}
+
+/// Clears the keys from memory, as far as Blood can.
+pub fn Seal.wipe(mut s: Seal) {
+    std.mem.volatile_zero(mut s.key)
+    std.mem.volatile_zero(mut s.row_key)
+    std.mem.volatile_zero(mut s.seen_key)
+}
+
+priv fn session_key(key: [u8; 32], session: [u8; 16]) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(session, key)
+    let out: [u8; 32] = [0; 32]
+    // Only asking for more than 8,160 bytes fails. Never go on with a key of zeros.
+    assert (try std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str(LABEL), mut out)) is .Ok(_)
+    std.mem.volatile_zero(mut prk)
+    out
+}
+
+priv fn nonce(count: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut out, 4, count)
+    out
+}
+
+/// What is readable but can't be changed: the row's number and its first three bytes.
+priv fn bound(seq: u64, head: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(seq)
+    out.push_bytes(head)
+    out
+}
+
+/// The encrypted form of `row`, to store in its place. To compress it too, [[pack]] it first. Give [[Clot.saved]] the original.
+pub fn Seal.seal(mut s: Seal, row: Row) -> Row fails { Error } {
+    if is_sealed(row.bytes) || row.bytes.len() < 2 { fail .Corrupt { at: 0 } }
+    if row.bytes.len() > 0x7fff_ff00 || s.count == 0xffff_ffff_ffff_ffff { fail .TooBig }
+    let packed = version_of(row.bytes) == 2
+    if packed && (row.bytes.len() < HEAD_LEN || row.bytes[2] != PACKED) { fail .Corrupt { at: 2 } }
+    let plain_head: u64 = if packed { HEAD_LEN } else { 2 }
+    let flags: u8 = if packed { PACKED } else { 0 }
+    let out: Vec<u8> = [CHANGED_VERSION, row.bytes[1], flags | ENCRYPTED]
+    let aad = bound(row.seq, out)
+    out.push_bytes(s.session)
+    out.push_u64_le(s.count)
+    let body = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_seal(s.row_key, nonce(s.count), aad, row.bytes[plain_head..row.bytes.len()], mut body)? } catch { _ => fail Error.TooBig }
+    // Counted before the row is stored, so a row that fails to store never shares its nonce.
+    s.count = s.count + 1
+    out.push_bytes(body.view_of())
+    Row { seq: row.seq, snapshot: row.snapshot, bytes: out }
+}
+
+/// Undoes [[Seal.seal]]. A row that isn't encrypted is refused, so nobody can slip one in.
+pub fn Seal.open(mut s: Seal, row: Row) -> Row fails { Error } {
+    if !is_sealed(row.bytes) { fail .NotEncrypted }
+    let from = HEAD_LEN + SESSION_LEN + COUNT_LEN
+    if row.bytes.len() < from + std.crypto.AEAD_TAG_LEN { fail .Corrupt { at: HEAD_LEN } }
+    let head = row.bytes[0..HEAD_LEN]
+    if head[2] & ~(PACKED | ENCRYPTED) != 0 { fail .Corrupt { at: 2 } }
+    let session: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut session, row.bytes[HEAD_LEN..HEAD_LEN + SESSION_LEN])
+    if session != s.seen {
+        s.seen_key = session_key(s.key, session)
+        s.seen = session
+    }
+    let count = std.bytes.load_u64_le(row.bytes, HEAD_LEN + SESSION_LEN)
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_open(s.seen_key, nonce(count), bound(row.seq, head), row.bytes[from..row.bytes.len()], mut plain)? } catch { _ => fail Error.WrongKey }
+    let flags = head[2] & ~ENCRYPTED
+    let out: Vec<u8> = if flags == 0 { [ROW_VERSION, head[1]] } else { [CHANGED_VERSION, head[1], flags] }
+    out.push_bytes(plain.view_of())
+    Row { seq: row.seq, snapshot: head[1] == 1, bytes: out }
+}

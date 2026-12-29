@@ -91,6 +91,7 @@ Building and uploading twice is harmless, so those just run again. The email isn
 - [x] A stable [file format](docs/format.md), checked against saved files of every version
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
+- [x] Encryption with [your own key](#encryption), if you want it
 - [x] A second program can't open the same folder
 - [x] Compression, if you turn it on with `set_pack(true)`
 - [x] Bring your own storage, such as IndexedDB or SQLite
@@ -98,10 +99,26 @@ Building and uploading twice is harmless, so those just run again. The email isn
 
 ### Not yet
 
-- [ ] Encryption. Data is stored as plain text
 - [ ] More than one process at a time per folder
 
 A bad last row looks the same as an unfinished write, so it is dropped too.
+
+## Encryption
+
+Data is stored as plain text unless you give a key of 32 random bytes:
+
+```blood
+let session: [u8; 16] = [0; 16]
+let _ = std.slice.copy_bytes(mut session, std.sys.Random.bytes(16)?) // new every time
+let s = clot.file.Store.open_encrypted("history", clot.Seal.new(key, session))?
+```
+
+`clot` doesn't keep the key, so if you lose it, the history is gone. `clot.file.change_key` encrypts a folder you already
+have. Row counts, sizes and times stay visible: see [what encryption covers](docs/architecture.md#encryption).
+
+> [!WARNING]
+> The cipher is standard (ChaCha20-Poly1305), but Blood's version of it hasn't been audited, and Blood says not to use it
+> in production. Don't rely on it yet for anything that has to stay secret.
 
 ## Packages
 

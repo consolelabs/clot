@@ -46,7 +46,9 @@ test "a changed row that doesn't fit the format is refused" {
     for flags in 0..=255u8 {
         let bad = good.clone()
         bad[2] = flags
-        assert flags == PACKED || (try c.load(0, bad)) is .Err(.Corrupt { at: 2 })
+        if flags == PACKED { continue }
+        let got = try c.load(0, bad)
+        assert if flags & ENCRYPTED != 0 { got is .Err(.Locked) } else { got is .Err(.Corrupt { at: 2 }) }
     }
     let more = good.clone()
     more.push(0)
