@@ -1,4 +1,4 @@
-/// Files written in version 1, kept as they were. Every later version has to open them, so add new
+/// Files written in versions 1 and 2, kept as they were. Every later version has to open them, so add new
 /// samples beside these and never change one.
 namespace clot.file
 
@@ -15,6 +15,20 @@ priv const SECOND: [str; 3] = [
     "434c4f54010000003b000000f5acef4f04000000000000000101030000000000000006000000736f2066617201000000",
     "000000000101060000006465706c6f790200000000000000010005000000656d61696c0b000000df79fadf0500000000",
     "000000010000040000006d6f7265",
+]
+
+/// Version 2, with every row packed.
+priv const PACKED_FIRST: [str; 3] = [
+    "434c4f5402000000320000005fd3626e00000000000000000200016f0000006390666060c8c854c08a1ecd99ccc80003",
+    "12405c949a98a2808560842963041997925a90935fa9808d0200100000000867ca690100000000000000020001120000",
+    "0063628002264628030013000000db35ba3a020000000000000002000130000000636180026520cecf56208400",
+]
+
+/// Begins with a snapshot, taken after everything in `PACKED_FIRST`.
+priv const PACKED_SECOND: [str; 3] = [
+    "434c4f54020000002800000036dc7c300300000000000000020101570000006362800025202ece57484b2c52c0433142",
+    "5533324a03c994d4829cfc4a056c140015000000fef16dfd0400000000000000020001220000006390656060c8cd2f4a",
+    "55c0450000",
 ]
 
 priv fn sample(lines: [str]) -> Vec<u8> {
@@ -75,6 +89,32 @@ priv fn open_calls(h: clot.Clot) {
     ]
 }
 
+test "a version 2 file and its snapshot open" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write(FIRST_NAME, sample(PACKED_FIRST))?
+        let s = Store.open("/h")?
+        let first = s.history().items().to_vec()
+        s.close()
+        assert first == [
+            .Entry { body: std.bytes.of_str("hi hi hi hi hi hi hi hi ✓") },
+            .Asked { call: 0, repeat: .Safe, body: std.bytes.of_str("read read read read read") },
+            .Asked { call: 1, repeat: .Once, body: std.bytes.of_str("deploy deploy deploy deploy") },
+            .Started { call: 0 },
+            .Started { call: 1 },
+            .Finished { call: 0, body: std.bytes.of_str("ok ok ok ok ok ok ok ok ok ok ok ok") },
+        ]
+        std.sys.Fs.write("/h/00000000000000000003.clot", sample(PACKED_SECOND))?
+        let s = Store.open("/h")?
+        defer s.close()
+        let h = s.history()
+        assert s.torn() == 0 && h.next_seq() == 5
+        assert h.base() == .Some(std.bytes.of_str("so far so far so far so far so far"))
+        assert h.items().to_vec() == [.Entry { body: std.bytes.of_str("more more more more more more") }]
+        assert h.calls().to_vec() == [clot.Call { id: 1, repeat: .Once, state: .Interrupted, body: std.bytes.of_str("deploy deploy deploy deploy") }]
+    }
+}
+
 test "this version writes the same bytes" {
     provide { std.sys.MemFs } {
         let s = Store.open("/h")?
@@ -110,9 +150,9 @@ test "a file from a later version is refused and left alone" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
         let later = sample(FIRST)
-        later[4] = 2
+        later[4] = 3
         std.sys.Fs.write(FIRST_NAME, later)?
-        let refused = try { let s = Store.open("/h")?; s.close(); false } catch { clot.Error.Version { got } => got == 2, _ => false }
+        let refused = try { let s = Store.open("/h")?; s.close(); false } catch { clot.Error.Version { got } => got == 3, _ => false }
         assert refused
         assert std.sys.Fs.read(FIRST_NAME)? == later
     }

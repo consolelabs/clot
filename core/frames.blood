@@ -2,21 +2,25 @@
 /// `"CLOT" version:u32`, then `length:u32 crc32c:u32 seq:u64 bytes` for each row.
 namespace clot
 
-priv const FILE_VERSION: u32 = 1
+/// The newest version of a stream this can read.
+priv const NEWEST_VERSION: u32 = 2
 pub const STREAM_HEADER_LEN: u64 = 8
 priv const FRAME_HEADER_LEN: u64 = 16
 
 pub struct Scan {
     pub rows: Vec<Row>,
+    /// The stream's version. Raise it before adding a row with a higher [[Row.version]].
+    pub version: u32,
     /// Where the good rows end. Cut the stream here before adding to it.
     pub end: u64,
     /// Bytes after `end`, left by a write that never finished.
     pub torn: u64,
 }
 
-pub fn stream_header() -> Vec<u8> {
+/// `version` is the highest [[Row.version]] the stream will hold.
+pub fn stream_header(version: u32 = 1) -> Vec<u8> {
     let out = std.bytes.of_str("CLOT")
-    out.push_u32_le(FILE_VERSION)
+    out.push_u32_le(version)
     out
 }
 
@@ -56,7 +60,7 @@ pub fn scan(bytes: [u8]) -> Scan fails { Error } {
     let .Some(magic) = r.take(4) else { fail .Corrupt { at: 0 } }
     if !std.bytes.eq(magic, b"CLOT") { fail .Corrupt { at: 0 } }
     let .Some(version) = r.u32_le() else { fail .Corrupt { at: 4 } }
-    if version != FILE_VERSION { fail .Version { got: version } }
+    if version < 1 || version > NEWEST_VERSION { fail .Version { got: version } }
     let rows: Vec<Row> = []
     let at = STREAM_HEADER_LEN
     while at < bytes.len() {
@@ -65,10 +69,12 @@ pub fn scan(bytes: [u8]) -> Scan fails { Error } {
             break
         }
         let body = bytes[f.from..f.to]
+        // An older clot would open this stream and then find a row it can't read.
+        if version_of(body) > version { fail .Corrupt { at } }
         rows.push(Row { seq: f.seq, snapshot: body.len() > 1 && body[1] == 1, bytes: body.to_vec() })
         at = f.to
     }
-    Scan { rows, end: at, torn: bytes.len() - at }
+    Scan { rows, version, end: at, torn: bytes.len() - at }
 }
 
 priv fn good_row_after(bytes: [u8], from: u64, rows: Vec<Row>) -> bool {

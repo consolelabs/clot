@@ -73,6 +73,11 @@ priv fn get_repeat(mut r: std.bytes.Reader) -> Repeat fails { Error } {
 }
 
 priv fn decode(bytes: [u8]) -> Decoded fails { Error } {
+    if version_of(bytes) == 2 { return decode_plain(plain(bytes)?)? }
+    decode_plain(bytes)?
+}
+
+priv fn decode_plain(bytes: [u8]) -> Decoded fails { Error } {
     let r = std.bytes.Reader.new(bytes)
     let version = get_u8(mut r)?
     if version != ROW_VERSION { fail .Version { got: version.to_u32() } }

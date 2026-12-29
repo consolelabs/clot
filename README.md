@@ -88,16 +88,16 @@ Building and uploading twice is harmless, so those just run again. The email isn
 - [x] After a crash, it says which calls are safe to run again (`.Safe`) and which need a decision (`.Once`)
 - [x] Snapshots, so opening doesn't have to read everything
 - [x] `prune()` deletes the files from before the newest snapshot, when you ask it to
-- [x] A stable [file format](docs/format.md), checked against saved version 1 files
+- [x] A stable [file format](docs/format.md), checked against saved files of every version
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
 - [x] A second program can't open the same folder
+- [x] Compression, if you turn it on with `set_pack(true)`
 - [x] Bring your own storage, such as IndexedDB or SQLite
 - [x] Runs as WebAssembly
 
 ### Not yet
 
-- [ ] Compression
 - [ ] Encryption. Data is stored as plain text
 - [ ] More than one process at a time per folder
 
@@ -123,6 +123,13 @@ To store rows somewhere else, use `clot` directly: see [Write your own storage](
 | Rebuilding a 1,000-turn chat (4,001 rows) | 5.8 ms |
 
 The rebuild times include leech's own work on each row.
+
+Compression, on made-up leech chats built from its own source, history and docs. On a cloud Linux machine:
+
+| Chat | Plain | Compressed | To compress a row | Loading every row, plain and compressed |
+| --- | ---: | ---: | ---: | ---: |
+| Coding, 1,293 rows | 2.4 MB | 1.0 MB | 0.02 ms | 1.5 ms, 7 ms |
+| Only talk, 81 rows | 81 KB | 52 KB | 0.02 ms | 0.03 ms, 0.5 ms |
 
 ## Tests
 

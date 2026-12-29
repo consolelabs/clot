@@ -1,0 +1,99 @@
+namespace clot
+
+/// A row each of a batch and a snapshot, both worth compressing, with a short row between them.
+priv fn long_rows() -> Vec<Row> fails { Error } {
+    let c = Clot.new()
+    let rows: Vec<Row> = []
+    let d = c.draft()
+    d.entry(std.bytes.of_str("the same few words, ".repeat(20)))
+    let a = d.ask(.Once, std.bytes.of_str("deploy to a server, ".repeat(10)))
+    save(mut c, mut rows, d)?
+    let d = c.draft()
+    d.start(a)
+    save(mut c, mut rows, d)?
+    let snap = c.snapshot(std.bytes.of_str("so far, so good. ".repeat(20)))?
+    c.saved(snap)?
+    rows.push(snap)
+    rows
+}
+
+test "packed rows are smaller and load the same" {
+    let rows = long_rows()?
+    let packed: Vec<Row> = []
+    for row in rows { packed.push(pack(row)) }
+    assert packed[0].bytes.len() * 3 < rows[0].bytes.len()
+    assert packed[2].bytes.len() * 3 < rows[2].bytes.len()
+    assert packed[0].version() == 2 && packed[2].version() == 2
+    assert packed[2].snapshot && packed[2].seq == 2
+    for n in 1..=3 {
+        let a = reopen(rows[0..n].to_vec())?
+        let b = reopen(packed[0..n].to_vec())?
+        assert a.items() == b.items() && a.calls() == b.calls() && a.base() == b.base()
+        assert a.next_seq() == b.next_seq()
+    }
+}
+
+test "a row that wouldn't get smaller stays as it was" {
+    let rows = long_rows()?
+    assert pack(rows[1]) == rows[1] && rows[1].version() == 1
+    let once = pack(rows[0])
+    assert pack(once) == once
+}
+
+test "a changed row that doesn't fit the format is refused" {
+    let good = pack(long_rows()?[0]).bytes
+    let c = Clot.new()
+    for flags in 0..=255u8 {
+        let bad = good.clone()
+        bad[2] = flags
+        assert flags == PACKED || (try c.load(0, bad)) is .Err(.Corrupt { at: 2 })
+    }
+    let more = good.clone()
+    more.push(0)
+    assert (try c.load(0, more)) is .Err(.Corrupt { .. })
+    for step in [1u8, 255u8] {
+        let bad = good.clone()
+        bad[3] = bad[3].wrapping_add(step)
+        assert (try c.load(0, bad)) is .Err(.Corrupt { .. })
+    }
+    for at in 0..good.len() {
+        assert (try c.load(0, good[0..at])) is .Err(_)
+        for bit in 0..8u8 {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ (1u8 << bit)
+            let other = Clot.new()
+            let _ = try other.load(0, bad)
+        }
+    }
+    assert c.next_seq() == 0
+}
+
+test "a packed stream survives cuts, and flipped bits are caught" {
+    let bytes = stream_header(2)
+    let ends: Vec<u64> = [bytes.len()]
+    let rows: Vec<Row> = []
+    for row in long_rows()? { rows.push(pack(row)); push_frame(mut bytes, pack(row))?; ends.push(bytes.len()) }
+    for cut in STREAM_HEADER_LEN..=bytes.len() {
+        let got = scan(bytes[0..cut])?
+        let whole: u64 = 0
+        for i in 1..ends.len() { if ends[i] <= cut { whole = i } }
+        assert got.version == 2 && got.rows == rows[0..whole].to_vec() && got.torn == cut - ends[whole]
+    }
+    for at in 0..bytes.len() {
+        for bit in 0..8u8 {
+            let bad = bytes.clone()
+            bad[at] = bad[at] ^ (1u8 << bit)
+            let result = try scan(bad)
+            match move result {
+                .Err { .. } => { assert at < ends[2] }
+                .Ok(got) => { assert at >= ends[2] && got.rows.len() == 2 }
+            }
+        }
+    }
+}
+
+test "a version 1 stream can't hold a version 2 row" {
+    let bytes = stream_header()
+    push_frame(mut bytes, pack(long_rows()?[0]))?
+    assert (try scan(bytes)) is .Err(.Corrupt { at: 8 })
+}
