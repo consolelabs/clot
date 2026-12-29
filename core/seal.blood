@@ -7,10 +7,14 @@ namespace clot
 pub const KEY_LEN: u64 = 32
 pub const SESSION_LEN: u64 = 16
 priv const COUNT_LEN: u64 = 8
+priv const LAST_COUNT: u64 = 0xffff_ffff_ffff_ffff
 priv const LABEL: str = "clot row version 2"
 
-/// Encrypts and decrypts rows. Make a new one each time the history is opened.
-pub struct Seal {
+/// Encrypts and decrypts rows. Make a new one each time the history is opened, and [[Seal.close]] it after.
+///
+/// `linear`, so Blood refuses code that would work on a copy: a copy counts on its own, and two rows
+/// with the same count give the contents away.
+pub linear struct Seal {
     priv key: [u8; 32],
     priv session: [u8; 16],
     priv row_key: [u8; 32],
@@ -27,11 +31,18 @@ pub fn Seal.new(key: [u8; 32], session: [u8; 16]) -> Seal {
     Seal { key, session, row_key, count: 0, seen: session, seen_key: row_key }
 }
 
-/// Clears the keys from memory, as far as Blood can.
+/// Clears the keys from memory, as far as Blood can. It can't be used again.
 pub fn Seal.wipe(mut s: Seal) {
     std.mem.volatile_zero(mut s.key)
     std.mem.volatile_zero(mut s.row_key)
     std.mem.volatile_zero(mut s.seen_key)
+    // Refuses to encrypt with the zeros.
+    s.count = LAST_COUNT
+}
+
+pub fn Seal.close(move s: Seal) {
+    s.wipe()
+    let Seal { .. } = move s
 }
 
 priv fn session_key(key: [u8; 32], session: [u8; 16]) -> [u8; 32] {
@@ -60,7 +71,7 @@ priv fn bound(seq: u64, head: [u8]) -> Vec<u8> {
 /// The encrypted form of `row`, to store in its place. To compress it too, [[pack]] it first. Give [[Clot.saved]] the original.
 pub fn Seal.seal(mut s: Seal, row: Row) -> Row fails { Error } {
     if is_sealed(row.bytes) || row.bytes.len() < 2 { fail .Corrupt { at: 0 } }
-    if row.bytes.len() > 0x7fff_ff00 || s.count == 0xffff_ffff_ffff_ffff { fail .TooBig }
+    if row.bytes.len() > 0x7fff_ff00 || s.count == LAST_COUNT { fail .TooBig }
     let packed = version_of(row.bytes) == 2
     if packed && (row.bytes.len() < HEAD_LEN || row.bytes[2] != PACKED) { fail .Corrupt { at: 2 } }
     let plain_head: u64 = if packed { HEAD_LEN } else { 2 }

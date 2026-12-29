@@ -214,3 +214,49 @@ priv fn pack_some(move s: Store, long: str) needs { std.sys.Fs } fails { std.sys
     s.set_pack(true)
     add(mut s, long)?
 }
+
+/// The session and count of every encrypted row in `dir`. The same pair twice would give both rows away.
+priv fn all_different(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, clot.Error } {
+    let seen: Vec<Vec<u8>> = []
+    for name in segments(dir)? {
+        for row in clot.scan(std.sys.Fs.read("$dir/$name")?)?.rows {
+            if !clot.is_sealed(row.bytes) { return false }
+            let pair = row.bytes[3..27].to_vec()
+            for old in seen { if old == pair { return false } }
+            seen.push(pair)
+        }
+    }
+    seen.len() > 1
+}
+
+test "no two rows in a folder are ever encrypted with the same session and count" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        fill(Store.open_encrypted("/h", seal(1, mut n))?)?
+        assert all_different("/h")?
+        // The same again after reopening, compressed, and with every row rewritten by one seal.
+        let s = Store.open_encrypted("/h", seal(1, mut n))?
+        pack_some(move s, "again and again and again and again and again and again")?
+        assert all_different("/h")?
+        let _ = change_key("/h", .Some(seal(1, mut n)), .Some(seal(2, mut n)))?
+        assert all_different("/h")?
+        fill(Store.open("/p")?)?
+        let _ = change_key("/p", .None, .Some(seal(1, mut n)))?
+        assert all_different("/p")?
+    }
+}
+
+test "a seal in a folder counts its rows" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        fill(Store.open_encrypted("/h", seal(1, mut n))?)?
+        let want: u64 = 0
+        for name in ["00000000000000000000", "00000000000000000001", "00000000000000000003"] {
+            for row in clot.scan(std.sys.Fs.read("/h/$name.clot")?)?.rows {
+                assert std.bytes.load_u64_le(row.bytes, 19) == want
+                want = want + 1
+            }
+        }
+        assert want == 5
+    }
+}

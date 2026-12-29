@@ -16,15 +16,18 @@ priv const OUTSIDE: str = "02000207070707070707070707070707070707000000000000000
 
 test "an encrypted row is exactly what the format says" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     let sealed = s.seal(entry(5, "secret")?)?
     assert std.enc.hex_str(sealed.bytes.view_of()) == OUTSIDE
     assert sealed.seq == 5 && !sealed.snapshot
     let other = Seal.new(test_key(0), [9; 16])
+    defer other.close()
     assert other.open(sealed)? == entry(5, "secret")?
 }
 
 test "the same row twice doesn't look the same" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     let a = s.seal(entry(0, "x")?)?
     let b = s.seal(entry(0, "x")?)?
     assert a.bytes != b.bytes
@@ -33,8 +36,10 @@ test "the same row twice doesn't look the same" {
 
 test "a wrong key, a changed bit, a cut or another row number is refused" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     let row = s.seal(entry(3, "a secret")?)?
     let wrong = Seal.new(test_key(1), [7; 16])
+    defer wrong.close()
     assert (try wrong.open(row)) is .Err(.WrongKey)
     assert (try s.open(Row { seq: 4, snapshot: false, bytes: row.bytes.clone() })) is .Err(.WrongKey)
     for at in 0..row.bytes.len() {
@@ -50,6 +55,7 @@ test "a wrong key, a changed bit, a cut or another row number is refused" {
 
 test "rows of every size come back" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     for n in 0..700u64 {
         let row = Row { seq: n, snapshot: false, bytes: encode_batch([.Entry { body: Vec.filled<u8>(n, 0x61) }])? }
         let sealed = s.seal(row)?
@@ -60,6 +66,7 @@ test "rows of every size come back" {
 
 test "without a key an encrypted row is locked, and with one a plain row is refused" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     let plain = entry(0, "x")?
     let c = Clot.new()
     assert (try c.load(0, s.seal(plain)?.bytes)) is .Err(.Locked)
@@ -76,6 +83,7 @@ test "unknown flags in a changed row are an error" {
 
 test "a compressed row can be encrypted, and comes back compressed" {
     let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
     let plain = entry(0, "again and again and again and again and again and again")?
     let packed = pack(plain)
     assert packed.version() == 2
@@ -90,4 +98,11 @@ test "a compressed row can be encrypted, and comes back compressed" {
     let bad = sealed.bytes.clone()
     bad[2] = 2
     assert (try s.open(Row { seq: 0, snapshot: false, bytes: bad })) is .Err(.WrongKey)
+}
+
+test "a wiped seal can't encrypt with the zeros it's left with" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    s.wipe()
+    assert (try s.seal(entry(0, "x")?)) is .Err(.TooBig)
 }

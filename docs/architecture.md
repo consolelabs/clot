@@ -116,8 +116,9 @@ What someone with the folder but not the key can still see and do:
 
 To compress, store `clot.pack(row)` instead of `row`. `load` takes either.
 
-To encrypt, make a `Seal` with your key and 16 new random bytes each time you open the history. Store what `seal` makes
-of the row, packed or not, but still give `saved` the original. Pass what you stored through `open` before `load`.
+To encrypt, make a `Seal` with your key and 16 new random bytes each time you open the history, and `close` it at the end.
+Keep using that one `Seal`: it counts the rows, and no two may get the same count. Store what `seal` makes of the row,
+packed or not, but still give `saved` the original. Pass what you stored through `open` before `load`.
 
 If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. A stream with
 packed or encrypted rows needs `stream_header(2)`. See [Format](format.md). For a real example,
