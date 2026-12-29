@@ -82,6 +82,25 @@ history/
   Stopping halfway is harmless: the newest file is already safely on the drive, and the next `prune()` finishes the job.
 - **After a failed write** the store refuses to go on, because what reached the disk is unknown. Open it again.
 
+## Watching from another program
+
+One program at a time can save, and holds the lock while it does. Others can open a `View`, which takes no lock and
+never writes.
+
+- **What it shows is there to stay.** A row can be read a moment before the program that wrote it has flushed it. So a
+  view flushes the file and the folder itself before showing anything, and a power cut can't take back what it showed.
+- **An unfinished last write is left out**, and left alone. It may still be on its way.
+- **Snapshots and `prune()`** can swap the files while it reads. It checks that it read the newest file, and starts over
+  if not. After 100 tries it gives up with `Busy`.
+- **Calls** say whether they were started, not what to do next. From outside, a call that is still running looks the
+  same as one that was cut off. Taking the lock is what proves the other program is gone, so only `Store.open` can say
+  `Run` or `Decide`.
+
+Several programs taking turns to save would need more. Each call would have to say which program is running it, and
+the others would need to know whether that program is still alive. Without that, a `.Once` call could run twice.
+
+Like the lock, this is for programs on one computer, not for network drives.
+
 ## Write your own storage
 
 1. Load the stored rows in order with `load(seq, bytes)`, from the newest snapshot or from row 0.

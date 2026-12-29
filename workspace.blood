@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "file", "examples/deploy"]
+    members: ["core", "file", "examples/deploy", "tests/processes"]
     toolchain: "0.0.19"
 }

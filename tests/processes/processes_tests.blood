@@ -1,0 +1,132 @@
+/// These build `main.blood` and run it as separate programs on the real disk, killing some with SIGKILL.
+namespace processes
+
+const WAIT: u64 = 20_000_000_000
+
+fn build(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = "$dir/processes"
+    let cmd = std.sys.command("blood")
+    for a in ["build", "--dev", "processes.main", "-o", program.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    program
+}
+
+fn start(program: str, what: str, dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, what)
+    std.sys.arg(mut cmd, dir)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// SIGKILL, so it gets no chance to tidy up.
+fn kill(mut c: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Process.kill(c.pid().to_u64(), 9)?
+    let _ = c.wait_within(WAIT)?
+}
+
+/// Reads until `c` has said `lines` lines, or it ended.
+fn hear(mut c: std.sys.IoChild, lines: u64) -> str fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while true {
+        let text = std.text.from_utf8_lossy(heard.view_of())
+        if text.split("\n").len() > lines { return text }
+        if c.read_stdout_within(mut heard, WAIT)? == 0 { return text }
+    }
+    ""
+}
+
+/// The last whole number in `text`.
+fn last_number(text: str) -> u64 {
+    let n: u64 = 0
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        // What follows the last line break may be half a number.
+        if i + 1 < lines.len() { n = lines[i].parse_u64() ?? n }
+    }
+    n
+}
+
+struct Round { sound: bool, confirmed: u64, shown: u64, changes: u64 }
+
+/// One program counts while two watch. One watcher is killed on the way, then the counting program.
+fn round(program: str, dir: str, turn: u64) -> Round needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let writer = start(program, "write", dir)?
+    defer writer.abort()
+    let confirmed = last_number(hear(mut writer, 1)?)
+    let watcher = start(program, "watch", dir)?
+    defer watcher.abort()
+    let doomed = start(program, "watch", dir)?
+    defer doomed.abort()
+    let _ = hear(mut watcher, 1)?
+    let _ = hear(mut doomed, 1)?
+    confirmed = std.num.max(confirmed, last_number(hear(mut writer, 8)?))
+    kill(mut doomed)?
+    confirmed = std.num.max(confirmed, last_number(hear(mut writer, 5 + turn % 5)?))
+    // Land the kill at a different moment each time.
+    std.sys.Clock.sleep(std.time.nanos(turn * 137_000 % 1_500_000))
+    kill(mut writer)?
+    std.sys.Fs.write("$dir/stop", [])?
+    let ended = watcher.wait_within(WAIT)?
+    std.sys.Fs.remove("$dir/stop")?
+    // Anything else means it saw a wrong count, or one that went back.
+    let sound = ended == .Some(std.sys.Exit.Code { code: 0 })
+    let last = hear(mut watcher, 1)?.trim().split(" ")
+    Round { sound, confirmed, shown: last[last.len() - 1].parse_u64() ?? 0, changes: last[0].parse_u64() ?? 0 }
+}
+
+/// How far the folder counted, as the next program to open it finds.
+fn reopen(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let s = clot.file.Store.open(dir)?
+    defer s.close()
+    count(s.history().base(), s.history().items()) ?? 0
+}
+
+/// Nothing confirmed or shown is lost when the program saving is killed.
+fn survives_kills(program: str, dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, clot.Error, clot.file.Unusable } {
+    let changes: u64 = 0
+    for turn in 0..40u64 {
+        let r = round(program, dir, turn)?
+        assert r.sound
+        changes = changes + r.changes
+        let n = reopen(dir)?
+        assert n >= r.confirmed && n == r.shown
+    }
+    // They really were following along.
+    assert changes > 40
+}
+
+/// What `next()` says about the only call, for a program that may act on it.
+fn next_step(dir: str) -> clot.Next needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let s = clot.file.Store.open(dir)?
+    defer s.close()
+    s.history().calls()[0].next()
+}
+
+fn refused(dir: str) -> bool needs { std.sys.Fs } {
+    try { let _ = next_step(dir)?; false } catch { clot.file.Unusable.Busy => true, _ => false }
+}
+
+/// Another program's call can be seen but not touched until that program is gone.
+fn leaves_calls_alone(program: str, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, clot.Error, clot.file.Unusable } {
+    let holder = start(program, "hold", dir)?
+    defer holder.abort()
+    let _ = hear(mut holder, 1)?
+    let v = clot.file.View.open(dir)?
+    let started = v.calls().len() == 1 && v.calls()[0].started
+    // Looking didn't loosen the lock.
+    let locked = refused(dir)
+    kill(mut holder)?
+    started && locked && next_step(dir)? == .Decide
+}
+
+// One test, because Blood cancels one of two builds of the same program that run at once.
+test "programs share a folder safely, even when killed" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("clot-processes", |base: str| {
+            let program = build(base)?
+            assert leaves_calls_alone(program, "$base/held")?
+            survives_kills(program, "$base/killed")?
+        })?
+    }
+}

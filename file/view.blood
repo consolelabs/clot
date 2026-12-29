@@ -1,0 +1,115 @@
+/// Watching a folder that another program may have open. A view never writes and takes no lock, so
+/// any number of them can follow along while one [[Store]] saves.
+namespace clot.file
+
+/// A call without a result, as a view sees it. It has no `next()` on purpose: only the program that
+/// has the folder open may run a call or decide about it.
+@derive(Eq, Show)
+pub struct OpenCall {
+    pub id: u64,
+    pub repeat: clot.Repeat,
+    /// It may be running now or it may have been cut off. Only opening the [[Store]] can tell.
+    pub started: bool,
+    pub body: Vec<u8>,
+}
+
+pub struct View {
+    priv dir: str,
+    priv path: str,
+    priv end: u64,
+    priv history: clot.Clot,
+}
+
+/// One reading of the newest file, already flushed.
+priv struct Reading { path: str, end: u64, history: clot.Clot }
+
+/// How often to start over when the files keep changing underneath.
+priv const TRIES: u64 = 100
+
+/// Opens `dir` to look at. It has to be there already. A write that isn't finished doesn't show.
+pub fn View.open(dir: str) -> View needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let Reading { path, end, history } = read_newest(dir)?
+    View { dir: dir.clone(), path, end, history }
+}
+
+/// Catches up with what was saved since, and says whether there was anything. If it fails, the view
+/// stays as it was.
+pub fn View.refresh(mut v: View) -> bool needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    if unchanged(v)? { return false }
+    let Reading { path, end, history } = read_newest(v.dir)?
+    let moved = path != v.path || end != v.end
+    v.path = path
+    v.end = end
+    v.history = history
+    moved
+}
+
+/// The program's own state from the newest snapshot, if there is one.
+pub fn View.base(v: View) -> Option<Vec<u8>> { v.history.base() }
+
+/// Everything saved since the newest snapshot, oldest first.
+pub fn View.items(v: View) -> [clot.Item] { v.history.items() }
+
+/// Calls with no result yet, oldest first.
+pub fn View.calls(v: View) -> Vec<OpenCall> {
+    let out: Vec<OpenCall> = []
+    for c in v.history.calls() {
+        out.push(OpenCall { id: c.id, repeat: c.repeat, started: c.state != .Asked, body: c.body.clone() })
+    }
+    out
+}
+
+/// A finished row is never changed, so the same file at the same length has nothing new.
+priv fn unchanged(v: View) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if newest(v.dir)? != .Some(v.path.clone()) { return false }
+    try { std.sys.Fs.stat(v.path)?.len == v.end } catch {
+        std.sys.IoError { kind, path } => if kind == .NotFound { false } else { fail std.sys.IoError { kind, path } }
+    }
+}
+
+priv fn read_newest(dir: str) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let bad: Vec<u8> = []
+    for _ in 0..TRIES {
+        // Listing while the other program prunes can miss both the old name and the new one.
+        let .Some(path) = newest(dir)? else { continue }
+        let .Some(bytes) = read_flushed(dir, path)? else { continue }
+        // The same race can turn up an old file, so make sure it is still the newest.
+        if newest(dir)? != .Some(path.clone()) { continue }
+        match try { replay(bytes)? } catch { e => {
+            // An unfinished write that was cut off and written over while we read looks like damage.
+            // Real damage reads the same twice.
+            if bytes == bad { fail e }
+            bad = bytes
+            continue
+        } } {
+            (end, history) => return Reading { path, end, history },
+        }
+    }
+    if newest(dir)? is .None { fail std.sys.IoError { kind: .NotFound, path: dir.clone() } }
+    fail Unusable.Busy
+}
+
+/// What is in the file, or nothing if it was pruned first. A row can be read before the program that
+/// wrote it has flushed it. Flushing here means nothing shows that a power cut could take back.
+priv fn read_flushed(dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch {
+        std.sys.IoError { kind, path } => if kind == .NotFound { .None } else { fail std.sys.IoError { kind, path } }
+    }
+    let .Some(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd)?
+    while bytes.len() < size {
+        if std.sys.Fs.read_at(fd, bytes.len(), size - bytes.len(), mut bytes)? == 0 { break }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn replay(bytes: [u8]) -> (u64, clot.Clot) fails { clot.Error } {
+    let scan = clot.scan(bytes)?
+    let history = clot.Clot.new()
+    for row in scan.rows { history.load(row.seq, row.bytes)? }
+    (scan.end, history)
+}

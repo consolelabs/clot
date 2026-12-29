@@ -81,6 +81,19 @@ Picking up where the last run stopped.
 
 Building and uploading twice is harmless, so those just run again. The email isn't, so it asks.
 
+### Watch from another program
+
+A `View` follows a folder while another program has it open. It never writes and never gets in the way:
+
+```blood
+let v = clot.file.View.open("history")?
+if v.refresh()? {
+    // Something was saved since. See v.base(), v.items() and v.calls().
+}
+```
+
+It shows the calls that are open but not what to do about them, because that's up to the program that saves.
+
 ## Features
 
 - [x] A write is there in full or not at all, and nothing shows in the state before it is stored
@@ -91,7 +104,7 @@ Building and uploading twice is harmless, so those just run again. The email isn
 - [x] A stable [file format](docs/format.md), checked against saved version 1 files
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
-- [x] A second program can't open the same folder
+- [x] A second program can't open the same folder to write, but any number can [watch it](#watch-from-another-program)
 - [x] Bring your own storage, such as IndexedDB or SQLite
 - [x] Runs as WebAssembly
 
@@ -99,7 +112,7 @@ Building and uploading twice is harmless, so those just run again. The email isn
 
 - [ ] Compression
 - [ ] Encryption. Data is stored as plain text
-- [ ] More than one process at a time per folder
+- [ ] More than one program writing to a folder. One writes at a time, and the others can watch
 
 A bad last row looks the same as an unfinished write, so it is dropped too.
 
@@ -108,7 +121,7 @@ A bad last row looks the same as an unfinished write, so it is dropped too.
 | Package | What it does | Access it needs |
 | --- | --- | --- |
 | `clot` ([core](core)) | The rules: rows, snapshots, calls. Does no I/O. | none |
-| `clot.file` ([file](file)) | Keeps a history in a folder. `Store` holds the state too, and `Log` only the rows. | `Fs` |
+| `clot.file` ([file](file)) | Keeps a history in a folder. `Store` holds the state too, and `Log` only the rows. `View` watches from another program. | `Fs` |
 
 To store rows somewhere else, use `clot` directly: see [Write your own storage](docs/architecture.md#write-your-own-storage).
 
@@ -131,7 +144,7 @@ blood test
 ```
 
 The tests cut the data at every byte, flip every bit, and use Blood's simulated disk to fail operations one by
-one and then cut the power.
+one and then cut the power. Others start real programs on one folder and kill them.
 
 ## License
 

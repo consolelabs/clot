@@ -1,0 +1,211 @@
+namespace clot.file
+
+/// Every entry a view shows, whether it is in the snapshot or after it.
+priv fn seen(v: View) -> str {
+    let out = ""
+    if v.base() is .Some(b) { out.push(std.text.from_utf8_lossy(b)) }
+    for item in v.items() {
+        if item is .Entry { body } { out.push(std.text.from_utf8_lossy(body)) }
+    }
+    out
+}
+
+test "a view follows a store that stays open, through snapshots and prunes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let s = Store.open("/h")?
+            defer s.close()
+            let v = View.open("/h")?
+            assert seen(v) == "" && !v.refresh()?
+            add(mut s, "a")?
+            assert seen(v) == "" && v.refresh()? && seen(v) == "a" && !v.refresh()?
+            add(mut s, "b")?
+            s.snapshot(b"ab")?
+            assert v.refresh()? && seen(v) == "ab" && v.items().is_empty()
+            add(mut s, "c")?
+            let _ = s.prune()?
+            assert v.refresh()? && seen(v) == "abc"
+            s.snapshot(b"abc")?
+            let _ = s.prune()?
+            assert v.refresh()? && seen(v) == "abc" && !v.refresh()?
+            // The store never noticed.
+            add(mut s, "d")?
+        }
+    }
+}
+
+test "a view hides an unfinished write and leaves the file alone" {
+    provide { std.sys.MemFs } {
+        add_one("/h", "a")?
+        let path = "/h/00000000000000000000.clot"
+        let whole = std.sys.Fs.read(path)?
+        add_one("/h", "b")?
+        let both = std.sys.Fs.read(path)?
+        let v = View.open("/h")?
+        assert seen(v) == "ab"
+        for cut in whole.len()..both.len() {
+            std.sys.Fs.write(path, both[0..cut].to_vec())?
+            assert seen(View.open("/h")?) == "a"
+            assert std.sys.Fs.read(path)? == both[0..cut].to_vec()
+        }
+        std.sys.Fs.write(path, both)?
+        assert seen(View.open("/h")?) == "ab"
+    }
+}
+
+test "a view fails on damage and keeps what it had" {
+    provide { std.sys.MemFs } {
+        add_one("/h", "a")?
+        let v = View.open("/h")?
+        add_one("/h", "b")?
+        let path = "/h/00000000000000000000.clot"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[8] = bytes[8] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        assert try { let _ = v.refresh()?; false } catch { clot.Error.Corrupt { .. } => true, _ => false }
+        assert seen(v) == "a"
+    }
+}
+
+test "a view needs a folder that is already there, and doesn't make one" {
+    provide { std.sys.MemFs } {
+        assert try { let _ = View.open("/h")?; false } catch { std.sys.IoError { kind, .. } => kind == .NotFound, _ => false }
+        assert !std.sys.Fs.exists("/h")?
+        std.sys.Fs.make_dir_all("/h")?
+        assert try { let _ = View.open("/h")?; false } catch { std.sys.IoError { kind, .. } => kind == .NotFound, _ => false }
+        assert std.sys.Fs.list("/h")?.is_empty()
+    }
+}
+
+priv fn shows_deploy(v: View, started: bool) -> bool {
+    v.calls() == [OpenCall { id: 0, repeat: .Once, started, body: std.bytes.of_str("deploy") }]
+}
+
+priv fn ask_deploy(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    defer s.close()
+    let d = s.history().draft()
+    let _ = d.ask(.Once, b"deploy")
+    s.commit(d)?
+}
+
+/// Starts call 0, puts it in a snapshot, and goes away without finishing it.
+priv fn start_deploy(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    defer s.close()
+    let d = s.history().draft()
+    d.start(0)
+    s.commit(d)?
+    s.snapshot(b"")?
+}
+
+test "a view shows a started call without saying what to do about it" {
+    provide { std.sys.MemFs } {
+        ask_deploy("/h")?
+        let v = View.open("/h")?
+        assert shows_deploy(v, false)
+        start_deploy("/h")?
+        assert v.refresh()? && shows_deploy(v, true)
+        // A view can't know that the program is gone. Opening the store does.
+        let s = Store.open("/h")?
+        defer s.close()
+        assert s.history().calls()[0].next() == .Decide
+    }
+}
+
+/// Like [[work]], with a view looking after every step, even a failed one. Returns the last thing it showed.
+priv fn work_watched(dir: str) -> str needs { std.sys.Fs } {
+    let shown = ""
+    let opened = try { Option.Some(Store.open(dir)?) } catch { _ => .None }
+    let .Some(s) = move opened else { return shown }
+    for t in ["a", "b", "!", "c", "d"] {
+        let went = try {
+            if t == "!" {
+                let state = texts(s)
+                s.snapshot(std.bytes.of_str(state))?
+                let _ = s.prune()?
+            } else { add(mut s, t)? }
+            true
+        } catch { _ => false }
+        try { shown = seen(View.open(dir)?) } catch { _ => {} }
+        if !went { break }
+    }
+    s.close()
+    shown
+}
+
+test "what a view showed survives a power cut, even when the write it saw had failed" {
+    let ahead: u64 = 0
+    for seed in 0..16u64 {
+        for op in 1..60u64 {
+            for on_folder in [false, true] {
+                provide { std.sim.SimDisk } {
+                    std.sim.Disk.faults(if on_folder { std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: op } } else { std.sim.SimFsFaults { eio_at: op, space: 0 } })
+                    let shown = ""
+                    provide { std.sys.SimFs } { shown = work_watched("/h") }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.sim.Disk.crash(seed * 1000 + op)
+                    provide { std.sys.SimFs } {
+                        let got = read_back("/h")?
+                        assert got.starts_with(shown) && "abcd".starts_with(got)
+                        if shown.len() > 0 && shown.len() < 4 { ahead = ahead + 1 }
+                    }
+                }
+            }
+        }
+    }
+    // Some of those did stop partway.
+    assert ahead > 0
+}
+
+/// What a view can run into while another program prunes or repairs, each once: a file at `/old`
+/// makes the next listing miss the newest file, `/none` makes it miss them all, and `/mixed` makes
+/// the next read come back jumbled.
+priv layer Racing: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let all = std.sys.Fs.list(dir)?
+        if std.sys.Fs.exists("/none")? { std.sys.Fs.remove("/none")?; return [] }
+        if std.sys.Fs.exists("/old")? {
+            std.sys.Fs.remove("/old")?
+            let top = ""
+            for e in all { if is_segment(e.name) && e.name > top { top = e.name.clone() } }
+            let rest: Vec<std.sys.DirEntry> = []
+            for e in move all { if e.name != top { rest.push(e) } }
+            return rest
+        }
+        all
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("/mixed")? { return std.sys.Fs.read_at(fd, at, len, mut into)? }
+        std.sys.Fs.remove("/mixed")?
+        let some = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, at, len, mut some)?
+        let bytes = std.bytes.Bytes.into_vec(move some)
+        bytes[8] = bytes[8] ^ 1
+        into.push_bytes(bytes.view_of())
+        n
+    }
+    ..
+}
+
+test "a view that reads at a bad moment tries again" {
+    provide { std.sys.MemFs } {
+        provide { Racing } {
+            add_one("/h", "a")?
+            snapshot_as("/h", "a")?
+            add_one("/h", "b")?
+            for what in ["/none", "/old", "/mixed"] {
+                std.sys.Fs.write(what, [])?
+                assert seen(View.open("/h")?) == "ab"
+                assert !std.sys.Fs.exists(what)?
+            }
+        }
+    }
+}
+
+priv fn snapshot_as(dir: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let s = Store.open(dir)?
+    defer s.close()
+    s.snapshot(std.bytes.of_str(state))?
+}

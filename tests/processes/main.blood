@@ -1,0 +1,81 @@
+/// The program the tests start several of: `write`, `hold` or `watch`, then a folder.
+///
+/// The history is a count. Entry number n says "n", and a snapshot says how many came before it.
+namespace processes
+
+pub fn main() -> u8 fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    provide { std.sys.Host } {
+        let what = std.sys.Env.arg(0) ?? ""
+        let dir = std.sys.Env.arg(1) ?? ""
+        match what {
+            "write" => { write(dir)?; 0 }
+            "hold" => { hold(dir)?; 0 }
+            "watch" => watch(dir)?,
+            _ => 2,
+        }
+    }
+}
+
+fn say(words: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$words\n"))? }
+
+fn number(b: [u8]) -> u64 { std.text.from_utf8_lossy(b).parse_u64() ?? 0xffff_ffff }
+
+/// How far a history has counted, or nothing if a number is missing, repeated or out of order.
+pub fn count(base: Option<Vec<u8>>, items: [clot.Item]) -> Option<u64> {
+    let n: u64 = if base is .Some(b) { number(b) } else { 0 }
+    for item in items {
+        if item is .Entry { body } {
+            if number(body) != n { return .None }
+            n = n + 1
+        }
+    }
+    .Some(n)
+}
+
+/// Counts until it is killed, saying each number once it is saved.
+fn write(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let s = clot.file.Store.open(dir)?
+    defer s.close()
+    let n = count(s.history().base(), s.history().items()) ?? 0
+    while true {
+        let d = s.history().draft()
+        d.entry(std.bytes.of_str("$n"))
+        s.commit(d)?
+        n = n + 1
+        say("$n")?
+        if n % 5 == 0 {
+            s.snapshot(std.bytes.of_str("$n"))?
+            let _ = s.prune()?
+        }
+    }
+}
+
+/// Starts a `.Once` call and never finishes it.
+fn hold(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let s = clot.file.Store.open(dir)?
+    defer s.close()
+    let d = s.history().draft()
+    let call = d.ask(.Once, b"deploy")
+    d.start(call)
+    s.commit(d)?
+    say("started")?
+    while true { std.sys.Clock.sleep(std.time.seconds(1)) }
+}
+
+/// Follows along until there is a file named `stop`, then says how far it got. Fails if the count is
+/// ever wrong or goes back.
+fn watch(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, clot.Error, clot.file.Unusable } {
+    let v = clot.file.View.open(dir)?
+    say("watching")?
+    let last: u64 = 0
+    let changes: u64 = 0
+    while true {
+        let stop = std.sys.Fs.exists("$dir/stop")?
+        if v.refresh()? { changes = changes + 1 }
+        let .Some(n) = count(v.base(), v.items()) else { say("wrong count")?; return 1 }
+        if n < last { say("went back from $last to $n")?; return 1 }
+        last = n
+        if stop { say("$changes $last")?; return 0 }
+    }
+    0
+}
