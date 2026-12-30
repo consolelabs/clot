@@ -77,6 +77,8 @@ history/
   the folder.
 - **Saving** adds one row at the end and flushes the drive. On macOS that is `F_FULLFSYNC`, since `fsync` alone
   doesn't promise to reach the disk there.
+- **Compressing** is off until you call `set_pack(true)` on the store. Rows that were saved before stay as they are, and so
+  they do when you turn it off again.
 - **`prune()`** deletes every file but the newest. It never happens by itself, because the old files are the only
   copy of what happened before the snapshot. They're also what you'd fall back on if the newest file got damaged.
   Stopping halfway is harmless: the newest file is already safely on the drive, and the next `prune()` finishes the job.
@@ -89,5 +91,7 @@ history/
 3. Store `row.bytes` under `row.seq`, all of it or none of it.
 4. Once it's stored for good, call `saved(row)`.
 
-If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. See
-[Format](format.md). For a real example, [leech](https://github.com/consolelabs/leech) does this with IndexedDB.
+To compress, store `clot.pack(row)` instead of `row`. `load` takes either.
+
+If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. A
+stream with packed rows needs `stream_header(2)`. See [Format](format.md). For a real example, [leech](https://github.com/consolelabs/leech) does this with IndexedDB.
