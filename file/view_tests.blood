@@ -209,3 +209,58 @@ priv fn snapshot_as(dir: str, state: str) needs { std.sys.Fs } fails { std.sys.I
     defer s.close()
     s.snapshot(std.bytes.of_str(state))?
 }
+
+test "a view with the key follows an encrypted folder" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let n: u8 = 0
+            let s = Store.open_encrypted("/h", seal(1, mut n))?
+            defer s.close()
+            let key = seal(1, mut n)
+            defer key.close()
+            let v = View.open_encrypted("/h", mut key)?
+            add(mut s, "a")?
+            assert v.refresh_encrypted(mut key)? && seen(v) == "a" && !v.refresh_encrypted(mut key)?
+            s.snapshot(b"a")?
+            let _ = s.prune()?
+            s.set_pack(true)
+            let long = "again and again and again and again and again and again"
+            add(mut s, long)?
+            add(mut s, "b")?
+            assert v.refresh_encrypted(mut key)? && seen(v) == "a${long}b"
+        }
+    }
+}
+
+test "a view without the right key is refused" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        add_with("/h", 1, mut n, "a")?
+        add_one("/p", "a")?
+        let right = seal(1, mut n)
+        defer right.close()
+        let wrong = seal(2, mut n)
+        defer wrong.close()
+        assert try { let _ = View.open("/h")?; false } catch { clot.Error.Locked => true, _ => false }
+        assert try { let _ = View.open_encrypted("/h", mut wrong)?; false } catch { clot.Error.WrongKey => true, _ => false }
+        assert try { let _ = View.open_encrypted("/p", mut right)?; false } catch { clot.Error.NotEncrypted => true, _ => false }
+    }
+}
+
+test "a view finds out about a changed key at the next save, and keeps what it had" {
+    provide { std.sys.MemFs } {
+        let n: u8 = 0
+        add_with("/h", 1, mut n, "a")?
+        let key = seal(1, mut n)
+        defer key.close()
+        let v = View.open_encrypted("/h", mut key)?
+        let _ = change_key("/h", .Some(seal(1, mut n)), .Some(seal(2, mut n)))?
+        assert !v.refresh_encrypted(mut key)? && seen(v) == "a"
+        add_with("/h", 2, mut n, "b")?
+        assert try { let _ = v.refresh_encrypted(mut key)?; false } catch { clot.Error.WrongKey => true, _ => false }
+        assert seen(v) == "a"
+        let new = seal(2, mut n)
+        defer new.close()
+        assert v.refresh_encrypted(mut new)? && seen(v) == "ab"
+    }
+}

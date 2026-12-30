@@ -92,6 +92,8 @@ if v.refresh()? {
 }
 ```
 
+If the folder is [encrypted](#encryption), use `View.open_encrypted` and `refresh_encrypted`, with the same key.
+
 It shows the calls that are open but not what to do about them, because that's up to the program that saves.
 
 ## Features

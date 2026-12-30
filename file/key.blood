@@ -25,14 +25,18 @@ fn Keyring.lock(mut k: Keyring, row: clot.Row) -> clot.Row fails { clot.Error } 
 
 /// Undoes [[Keyring.lock]] for every row of a file.
 fn Keyring.unlock(mut k: Keyring, rows: Vec<clot.Row>) -> Vec<clot.Row> fails { clot.Error } {
+    if k.seals.len() > 0 { opened_rows(rows, mut k.seals[0])? } else { plain_rows(rows)? }
+}
+
+fn opened_rows(rows: Vec<clot.Row>, mut seal: clot.Seal) -> Vec<clot.Row> fails { clot.Error } {
     let out: Vec<clot.Row> = []
-    for row in rows {
-        if k.seals.len() > 0 { out.push(k.seals[0].open(row)?) } else {
-            if clot.is_sealed(row.bytes) { fail .Locked }
-            out.push(row.clone())
-        }
-    }
+    for row in rows { out.push(seal.open(row)?) }
     out
+}
+
+fn plain_rows(rows: Vec<clot.Row>) -> Vec<clot.Row> fails { clot.Error } {
+    for row in rows { if clot.is_sealed(row.bytes) { fail .Locked } }
+    rows.clone()
 }
 
 fn Keyring.close(move k: Keyring) {
