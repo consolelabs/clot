@@ -28,7 +28,14 @@ priv const TRIES: u64 = 100
 
 /// Opens `dir` to look at. It has to be there already. A write that isn't finished doesn't show.
 pub fn View.open(dir: str) -> View needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
-    let Reading { path, end, history } = read_newest(dir)?
+    let Reading { path, end, history } = read_newest(dir) { rows => try plain_rows(rows) }?
+    View { dir: dir.clone(), path, end, history }
+}
+
+/// [[View.open]] for a folder that is encrypted. The view doesn't keep `seal`, so give it to
+/// [[View.refresh_encrypted]] each time, and close it when you're done.
+pub fn View.open_encrypted(dir: str, mut seal: clot.Seal) -> View needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let Reading { path, end, history } = read_newest(dir) { rows => try opened_rows(rows, mut seal) }?
     View { dir: dir.clone(), path, end, history }
 }
 
@@ -36,7 +43,17 @@ pub fn View.open(dir: str) -> View needs { std.sys.Fs } fails { std.sys.IoError,
 /// stays as it was.
 pub fn View.refresh(mut v: View) -> bool needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
     if unchanged(v)? { return false }
-    let Reading { path, end, history } = read_newest(v.dir)?
+    v.show(read_newest(v.dir) { rows => try plain_rows(rows) }?)
+}
+
+/// [[View.refresh]] for a folder that is encrypted.
+pub fn View.refresh_encrypted(mut v: View, mut seal: clot.Seal) -> bool needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    if unchanged(v)? { return false }
+    v.show(read_newest(v.dir) { rows => try opened_rows(rows, mut seal) }?)
+}
+
+priv fn View.show(mut v: View, move r: Reading) -> bool {
+    let Reading { path, end, history } = move r
     let moved = path != v.path || end != v.end
     v.path = path
     v.end = end
@@ -67,7 +84,7 @@ priv fn unchanged(v: View) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
-priv fn read_newest(dir: str) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+priv fn read_newest(dir: str, unlock: |Vec<clot.Row>| -> Result<Vec<clot.Row>, clot.Error>) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
     let bad: Vec<u8> = []
     for _ in 0..TRIES {
         // Listing while the other program prunes can miss both the old name and the new one.
@@ -75,7 +92,7 @@ priv fn read_newest(dir: str) -> Reading needs { std.sys.Fs } fails { std.sys.Io
         let .Some(bytes) = read_flushed(dir, path)? else { continue }
         // The same race can turn up an old file, so make sure it is still the newest.
         if newest(dir)? != .Some(path.clone()) { continue }
-        match try { replay(bytes)? } catch { e => {
+        match try { replay(bytes) { rows => unlock(rows) }? } catch { e => {
             // An unfinished write that was cut off and written over while we read looks like damage.
             // Real damage reads the same twice.
             if bytes == bad { fail e }
@@ -107,9 +124,9 @@ priv fn read_flushed(dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs 
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
-priv fn replay(bytes: [u8]) -> (u64, clot.Clot) fails { clot.Error } {
+priv fn replay(bytes: [u8], unlock: |Vec<clot.Row>| -> Result<Vec<clot.Row>, clot.Error>) -> (u64, clot.Clot) fails { clot.Error } {
     let scan = clot.scan(bytes)?
     let history = clot.Clot.new()
-    for row in scan.rows { history.load(row.seq, row.bytes)? }
+    for row in unlock(scan.rows)? { history.load(row.seq, row.bytes)? }
     (scan.end, history)
 }

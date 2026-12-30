@@ -117,6 +117,8 @@ never writes.
 - **An unfinished last write is left out**, and left alone. It may still be on its way.
 - **Snapshots and `prune()`** can swap the files while it reads. It checks that it read the newest file, and starts over
   if not. After 100 tries it gives up with `Busy`.
+- **An encrypted folder** needs `View.open_encrypted` and `refresh_encrypted`. The view doesn't keep the key. If the
+  key is changed, the view finds out at the next save: refreshing fails with `WrongKey` and it keeps what it had.
 - **Calls** say whether they were started, not what to do next. From outside, a call that is still running looks the
   same as one that was cut off. Taking the lock is what proves the other program is gone, so only `Store.open` can say
   `Run` or `Decide`.
