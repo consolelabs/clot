@@ -1,6 +1,6 @@
 # Format
 
-Versions 1 and 2. Version 2 adds compressed rows. Numbers are little-endian.
+Versions 1 and 2. Version 2 adds compressed and encrypted rows. Numbers are little-endian.
 
 ## What stays the same
 
@@ -71,9 +71,32 @@ A version 1 row that was changed on the way to storage. The third byte says how,
 | Bit | Meaning | The rest of the row |
 | ---: | --- | --- |
 | 1 | Compressed | Length before compressing, `u32`, then one [raw DEFLATE](https://www.rfc-editor.org/rfc/rfc1951) stream and nothing after it |
+| 2 | Encrypted | See [Encrypted](#encrypted) |
 
 Undoing it gives back what follows the first two bytes of the version 1 row. Any other bit is an error, and so is
 none at all. A row is only compressed if that makes it smaller, and never depends on another row. The checksum covers
 the bytes as they are stored, so damage is found before anything is decompressed.
+
+A row that is both is compressed first and then encrypted, so it's decrypted first.
+
+### Encrypted
+
+| Field | Size |
+| --- | --- |
+| Session: random, new each time the history is opened | 16 bytes |
+| Count: rows encrypted before this one in the session | `u64` |
+| Ciphertext | as long as what was encrypted |
+| Tag | 16 bytes |
+
+- What is encrypted is everything after the head: the first two bytes of a version 1 row, or three of a compressed one.
+- The cipher is ChaCha20-Poly1305 (RFC 8439). Its nonce is 4 zero bytes and then the count.
+- Its key is 32 bytes of HKDF-SHA256 (RFC 5869), with the session as the salt, your 32-byte key as the input, and
+  `clot row version 2` as the info.
+- The tag also covers the row number (`u64`) and then the stored row's first three bytes. They can be read, but not
+  changed.
+
+An unfinished write is still found without the key, and a wrong key is never mistaken for one.
+
+## Bad bytes
 
 Every read is checked. Bytes that don't fit are an `Error`, never a crash.

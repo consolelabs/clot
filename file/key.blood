@@ -1,0 +1,85 @@
+/// Encrypting a folder that isn't yet, changing its key, or taking encryption off.
+namespace clot.file
+
+/// The key for a folder, or none if it isn't encrypted. It's a list because Blood changes an item of a
+/// list in place, but only lends out what is in an `Option`.
+linear struct Keyring { seals: Vec<clot.Seal> }
+
+fn no_key() -> Keyring { Keyring { seals: Vec.new_linear<clot.Seal>() } }
+
+fn one_key(move seal: clot.Seal) -> Keyring {
+    let seals = Vec.new_linear<clot.Seal>()
+    seals.push_linear(move seal)
+    Keyring { seals }
+}
+
+priv fn keyring(move seal: Option<clot.Seal>) -> Keyring {
+    match move seal { .Some(s) => one_key(move s), .None => no_key() }
+}
+
+/// How `row` is stored.
+fn Keyring.lock(mut k: Keyring, row: clot.Row) -> clot.Row fails { clot.Error } {
+    if k.seals.len() == 0 { return row.clone() }
+    k.seals[0].seal(row)?
+}
+
+/// Undoes [[Keyring.lock]] for every row of a file.
+fn Keyring.unlock(mut k: Keyring, rows: Vec<clot.Row>) -> Vec<clot.Row> fails { clot.Error } {
+    let out: Vec<clot.Row> = []
+    for row in rows {
+        if k.seals.len() > 0 { out.push(k.seals[0].open(row)?) } else {
+            if clot.is_sealed(row.bytes) { fail .Locked }
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+fn Keyring.close(move k: Keyring) {
+    // Where it is, since moving it out would leave a copy behind.
+    if k.seals.len() > 0 { k.seals[0].wipe() }
+    let Keyring { seals } = move k
+    Vec.drain_with(move seals) { move s => s.close() }
+}
+
+/// Rewrites every file in `dir` from the key in `from` to the key in `to`, where `.None` means not
+/// encrypted. Returns how many files it rewrote. Each file is replaced whole, the newest last, so if this
+/// is cut short the folder still opens the old way: run it again to finish.
+///
+/// The old bytes may still be on the drive, in backups or in the free space, after this returns.
+pub fn change_key(dir: str, move from: Option<clot.Seal>, move to: Option<clot.Seal>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    let old = keyring(move from)
+    defer old.close()
+    let new = keyring(move to)
+    defer new.close()
+    let lock = take_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let names = segments(dir)?
+    names.sort()
+    // Read everything once first, so a wrong key or a damaged file changes nothing.
+    let todo: Vec<str> = []
+    for i in 0..names.len() {
+        let path = "$dir/${names[i]}"
+        let scan = clot.scan(std.sys.Fs.read(path)?)?
+        // Only the newest file can end in an unfinished write.
+        if scan.torn > 0 && i + 1 < names.len() { fail clot.Error.Corrupt { at: scan.end } }
+        // Done by a run that was cut short.
+        if !scan.rows.is_empty() && (try new.unlock(scan.rows)) is .Ok(_) { continue }
+        let _ = old.unlock(scan.rows)?
+        todo.push(path)
+    }
+    for path in todo {
+        let rows = old.unlock(clot.scan(std.sys.Fs.read(path)?)?.rows)?
+        let version: u32 = 1
+        let frames: Vec<u8> = []
+        for row in rows {
+            let stored = new.lock(row)?
+            if stored.version() > version { version = stored.version() }
+            clot.push_frame(mut frames, stored)?
+        }
+        let bytes = clot.stream_header(version)
+        bytes.push_bytes(frames)
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    }
+    todo.len()
+}

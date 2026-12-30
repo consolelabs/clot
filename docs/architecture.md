@@ -84,6 +84,29 @@ history/
   Stopping halfway is harmless: the newest file is already safely on the drive, and the next `prune()` finishes the job.
 - **After a failed write** the store refuses to go on, because what reached the disk is unknown. Open it again.
 
+## Encryption
+
+Off unless you bring a key: 32 random bytes that you keep somewhere other than next to the history. `clot` never
+stores it. Each row is encrypted on its own, just before it's stored. The exact bytes are in [Format](format.md#encrypted).
+
+- **A lost key** means the history is gone. There is no second way in, so keep a copy of the key.
+- **A wrong key** is `Error.WrongKey`, and no key is `Error.Locked`. Neither changes the folder. If someone changed an
+  encrypted row, that is `WrongKey` too, because the two look the same.
+- **A folder that isn't encrypted** is `Error.NotEncrypted` when you open it with a key, so nobody can swap in a plain
+  one. `change_key` encrypts it, changes its key, or takes encryption off. If that's cut short, run it again.
+- **A password isn't a key.** Turn it into one first with something slow, such as `std.crypto.argon2id`.
+
+What someone with the folder but not the key can still see and do:
+
+- They can see how many rows there are, how long each one is, which are snapshots, which were saved in the same run,
+  and when the files changed. With compression on, a row's length also hints at how repetitive it is.
+- They can delete rows from the end or whole files, or put back an older copy of the folder. `clot` can't tell.
+- They can move rows between two histories that share a key, if the row numbers fit. Give each history its own key.
+- They may find the old plain text in backups or in the drive's free space after `change_key`.
+
+> [!WARNING]
+> The cipher is standard, but Blood's version of it hasn't been audited, and Blood says not to rely on it in production yet.
+
 ## Write your own storage
 
 1. Load the stored rows in order with `load(seq, bytes)`, from the newest snapshot or from row 0.
@@ -93,5 +116,10 @@ history/
 
 To compress, store `clot.pack(row)` instead of `row`. `load` takes either.
 
-If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. A
-stream with packed rows needs `stream_header(2)`. See [Format](format.md). For a real example, [leech](https://github.com/consolelabs/leech) does this with IndexedDB.
+To encrypt, make a `Seal` with your key and 16 new random bytes each time you open the history, and `close` it at the end.
+Keep using that one `Seal`: it counts the rows, and no two may get the same count. Store what `seal` makes of the row,
+packed or not, but still give `saved` the original. Pass what you stored through `open` before `load`.
+
+If your storage is one stream of bytes, `stream_header`, `push_frame` and `scan` handle the framing. A stream with
+packed or encrypted rows needs `stream_header(2)`. See [Format](format.md). For a real example,
+[leech](https://github.com/consolelabs/leech) does this with IndexedDB.

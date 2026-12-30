@@ -4,6 +4,7 @@ namespace clot
 priv const CHANGED_VERSION: u8 = 2
 /// The bits of the third byte. Any other bit is refused.
 priv const PACKED: u8 = 1
+priv const ENCRYPTED: u8 = 2
 
 priv const HEAD_LEN: u64 = 3
 
@@ -26,9 +27,13 @@ pub fn Row.version(r: Row) -> u32 { version_of(r.bytes) }
 
 priv fn version_of(bytes: [u8]) -> u32 { if bytes.len() > 0 && bytes[0] == CHANGED_VERSION { 2 } else { 1 } }
 
-/// Undoes a version 2 row, back to the version 1 row it was made from.
+/// Whether these are the bytes of an encrypted row, which only [[Seal.open]] can read.
+pub fn is_sealed(bytes: [u8]) -> bool { bytes.len() >= HEAD_LEN && bytes[0] == CHANGED_VERSION && bytes[2] & ENCRYPTED != 0 }
+
+/// Undoes a compressed version 2 row, back to the version 1 row it was made from.
 priv fn plain(bytes: [u8]) -> Vec<u8> fails { Error } {
     if bytes.len() < HEAD_LEN { fail .Corrupt { at: bytes.len() } }
+    if is_sealed(bytes) { fail .Locked }
     if bytes[2] != PACKED { fail .Corrupt { at: 2 } }
     let r = std.bytes.Reader.new(bytes)
     r.skip(HEAD_LEN) ?? fail .Corrupt { at: HEAD_LEN }
