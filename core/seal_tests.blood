@@ -1,0 +1,108 @@
+namespace clot
+
+priv fn test_key(first: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32u64 { k[i] = i.to_u8() }
+    k[0] = first
+    k
+}
+
+priv fn entry(seq: u64, text: str) -> Row fails { Error } {
+    Row { seq, snapshot: false, bytes: encode_batch([.Entry { body: std.bytes.of_str(text) }])? }
+}
+
+/// Made with Node's own ChaCha20-Poly1305 and HKDF, so another program can read what clot writes.
+priv const OUTSIDE: str = "020002070707070707070707070707070707070000000000000000699bb1b06d4c9fb38805365a860d4e92e84daf170f80e91c0ea9a6"
+
+test "an encrypted row is exactly what the format says" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    let sealed = s.seal(entry(5, "secret")?)?
+    assert std.enc.hex_str(sealed.bytes.view_of()) == OUTSIDE
+    assert sealed.seq == 5 && !sealed.snapshot
+    let other = Seal.new(test_key(0), [9; 16])
+    defer other.close()
+    assert other.open(sealed)? == entry(5, "secret")?
+}
+
+test "the same row twice doesn't look the same" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    let a = s.seal(entry(0, "x")?)?
+    let b = s.seal(entry(0, "x")?)?
+    assert a.bytes != b.bytes
+    assert s.open(a)? == s.open(b)?
+}
+
+test "a wrong key, a changed bit, a cut or another row number is refused" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    let row = s.seal(entry(3, "a secret")?)?
+    let wrong = Seal.new(test_key(1), [7; 16])
+    defer wrong.close()
+    assert (try wrong.open(row)) is .Err(.WrongKey)
+    assert (try s.open(Row { seq: 4, snapshot: false, bytes: row.bytes.clone() })) is .Err(.WrongKey)
+    for at in 0..row.bytes.len() {
+        for bit in 0..8u8 {
+            let bad = row.bytes.clone()
+            bad[at] = bad[at] ^ (1u8 << bit)
+            assert (try s.open(Row { seq: 3, snapshot: false, bytes: bad })) is .Err(_)
+        }
+        assert (try s.open(Row { seq: 3, snapshot: false, bytes: row.bytes[0..at].to_vec() })) is .Err(_)
+    }
+    assert s.open(row)? == entry(3, "a secret")?
+}
+
+test "rows of every size come back" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    for n in 0..700u64 {
+        let row = Row { seq: n, snapshot: false, bytes: encode_batch([.Entry { body: Vec.filled<u8>(n, 0x61) }])? }
+        let sealed = s.seal(row)?
+        assert sealed.bytes.len() == row.bytes.len() + 41
+        assert s.open(sealed)? == row
+    }
+}
+
+test "without a key an encrypted row is locked, and with one a plain row is refused" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    let plain = entry(0, "x")?
+    let c = Clot.new()
+    assert (try c.load(0, s.seal(plain)?.bytes)) is .Err(.Locked)
+    assert c.next_seq() == 0
+    assert (try s.open(plain)) is .Err(.NotEncrypted)
+}
+
+test "unknown flags in a changed row are an error" {
+    for flags in [0u8, 1, 4, 5, 128] {
+        let c = Clot.new()
+        assert (try c.load(0, [2, 0, flags])) is .Err(_)
+    }
+}
+
+test "a compressed row can be encrypted, and comes back compressed" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    let plain = entry(0, "again and again and again and again and again and again")?
+    let packed = pack(plain)
+    assert packed.version() == 2
+    let sealed = s.seal(packed)?
+    assert sealed.bytes[2] == 3 && sealed.version() == 2
+    assert s.open(sealed)? == packed
+    let c = Clot.new()
+    assert (try c.load(0, sealed.bytes)) is .Err(.Locked)
+    c.load(0, s.open(sealed)?.bytes)?
+    assert c.items()[0] == .Entry { body: std.bytes.of_str("again and again and again and again and again and again") }
+    // The flags can't be changed to hide that it was compressed.
+    let bad = sealed.bytes.clone()
+    bad[2] = 2
+    assert (try s.open(Row { seq: 0, snapshot: false, bytes: bad })) is .Err(.WrongKey)
+}
+
+test "a wiped seal can't encrypt with the zeros it's left with" {
+    let s = Seal.new(test_key(0), [7; 16])
+    defer s.close()
+    s.wipe()
+    assert (try s.seal(entry(0, "x")?)) is .Err(.TooBig)
+}

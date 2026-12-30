@@ -101,20 +101,37 @@ It shows the calls that are open but not what to do about them, because that's u
 - [x] After a crash, it says which calls are safe to run again (`.Safe`) and which need a decision (`.Once`)
 - [x] Snapshots, so opening doesn't have to read everything
 - [x] `prune()` deletes the files from before the newest snapshot, when you ask it to
-- [x] A stable [file format](docs/format.md), checked against saved version 1 files
+- [x] A stable [file format](docs/format.md), checked against saved files of every version
 - [x] An unfinished last write is cut off, and `torn()` says how many bytes went
 - [x] Damage in the middle of a file is an error, never skipped
+- [x] Encryption with [your own key](#encryption), if you want it
 - [x] A second program can't open the same folder to write, but any number can [watch it](#watch-from-another-program)
+- [x] Compression, if you turn it on with `set_pack(true)`
 - [x] Bring your own storage, such as IndexedDB or SQLite
 - [x] Runs as WebAssembly
 
 ### Not yet
 
-- [ ] Compression
-- [ ] Encryption. Data is stored as plain text
 - [ ] More than one program writing to a folder. One writes at a time, and the others can watch
 
 A bad last row looks the same as an unfinished write, so it is dropped too.
+
+## Encryption
+
+Data is stored as plain text unless you give a key of 32 random bytes:
+
+```blood
+let session: [u8; 16] = [0; 16]
+let _ = std.slice.copy_bytes(mut session, std.sys.Random.bytes(16)?) // new every time
+let s = clot.file.Store.open_encrypted("history", clot.Seal.new(key, session))?
+```
+
+`clot` doesn't keep the key, so if you lose it, the history is gone. `clot.file.change_key` encrypts a folder you already
+have. Row counts, sizes and times stay visible: see [what encryption covers](docs/architecture.md#encryption).
+
+> [!WARNING]
+> The cipher is standard (ChaCha20-Poly1305), but Blood's version of it hasn't been audited, and Blood says not to use it
+> in production. Don't rely on it yet for anything that has to stay secret.
 
 ## Packages
 
@@ -136,6 +153,13 @@ To store rows somewhere else, use `clot` directly: see [Write your own storage](
 | Rebuilding a 1,000-turn chat (4,001 rows) | 5.8 ms |
 
 The rebuild times include leech's own work on each row.
+
+Compression, on made-up leech chats built from its own source, history and docs. On a cloud Linux machine:
+
+| Chat | Plain | Compressed | To compress a row | Loading every row, plain and compressed |
+| --- | ---: | ---: | ---: | ---: |
+| Coding, 1,293 rows | 2.4 MB | 1.0 MB | 0.02 ms | 1.5 ms, 7 ms |
+| Only talk, 81 rows | 81 KB | 52 KB | 0.02 ms | 0.03 ms, 0.5 ms |
 
 ## Tests
 

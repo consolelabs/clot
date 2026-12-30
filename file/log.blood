@@ -16,9 +16,12 @@ pub linear struct Log {
     priv lock: std.os.Fd,
     priv fd: std.os.Fd,
     priv end: u64,
+    /// The newest file's version.
+    priv version: u32,
     priv failed: bool,
     priv torn: u64,
     priv found: Vec<clot.Row>,
+    priv keys: Keyring,
 }
 
 priv fn segment(dir: str, seq: u64) -> str {
@@ -65,19 +68,31 @@ priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.Io
 /// Opens the rows in `dir`, making the folder if needed. A write the last run didn't finish is cut
 /// off; damage anywhere else fails.
 pub fn Log.open(dir: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    open_log(dir, no_key())?
+}
+
+/// [[Log.open]] for a folder that is encrypted, or new. A wrong key fails and changes nothing.
+pub fn Log.open_encrypted(dir: str, move seal: clot.Seal) -> Log needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    open_log(dir, one_key(move seal))?
+}
+
+priv fn open_log(dir: str, move keys: Keyring) -> Log needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
+    errdefer keys.close()
     std.sys.Fs.make_dir_all(dir)?
     let lock = take_lock(dir)?
     errdefer std.sys.Fs.close_quiet(move lock)
     if newest(dir)? is .None { std.sys.Fs.write_durable(segment(dir, 0), clot.stream_header(), .Stable)? }
     let .Some(path) = newest(dir)? else { fail std.sys.IoError { kind: .NotFound, path: dir.clone() } }
+    let scan = clot.scan(std.sys.Fs.read(path)?)?
+    // Before anything in the folder changes, so the wrong key does no harm.
+    let found = keys.unlock(scan.rows)?
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    let scan = clot.scan(std.sys.Fs.read(path)?)?
     if scan.torn > 0 { std.sys.Fs.truncate(fd, scan.end)? }
     // What we just read may still be only in memory, so flush it before anyone relies on it.
     std.sys.Fs.sync(fd, .Stable)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-    Log { dir: dir.clone(), lock, fd, end: scan.end, failed: false, torn: scan.torn, found: scan.rows }
+    Log { dir: dir.clone(), lock, fd, end: scan.end, version: scan.version, failed: false, torn: scan.torn, found, keys }
 }
 
 /// The rows that were there when it was opened, oldest first. Gives them away, so call it once.
@@ -89,7 +104,8 @@ pub fn Log.torn(l: Log) -> u64 { l.torn }
 /// Saves `row`. When this returns, it survives a power cut.
 pub fn Log.append(mut l: Log, row: clot.Row) needs { std.sys.Fs } fails { std.sys.IoError, clot.Error, Unusable } {
     if l.failed { fail .Failed }
-    let bytes = if row.snapshot { clot.stream_header() } else { Vec.new<u8>() }
+    let row = l.keys.lock(row)?
+    let bytes = if row.snapshot { clot.stream_header(row.version()) } else { Vec.new<u8>() }
     clot.push_frame(mut bytes, row)?
     l.failed = true
     if row.snapshot {
@@ -98,7 +114,14 @@ pub fn Log.append(mut l: Log, row: clot.Row) needs { std.sys.Fs } fails { std.sy
         let old = std.mem.replace(mut l.fd, std.sys.Fs.open(path, .ReadWrite)?)
         std.sys.Fs.close_quiet(move old)
         l.end = bytes.len()
+        l.version = row.version()
     } else {
+        if row.version() > l.version {
+            // On the drive before the row is, so an older clot never sees the row in a file it would open.
+            let _ = std.sys.Fs.write_at(l.fd, 0, clot.stream_header(row.version()))?
+            std.sys.Fs.sync(l.fd, .Stable)?
+            l.version = row.version()
+        }
         let _ = std.sys.Fs.write_at(l.fd, l.end, bytes)?
         std.sys.Fs.sync(l.fd, .Stable)?
         l.end = l.end + bytes.len()
@@ -123,7 +146,8 @@ pub fn Log.prune(l: Log) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Un
 }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {
-    let Log { lock, fd, .. } = move l
+    let Log { lock, fd, keys, .. } = move l
+    keys.close()
     std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.close_quiet(move lock)
 }

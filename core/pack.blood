@@ -1,0 +1,49 @@
+/// Version 2 rows: a version 1 row whose bytes were changed on the way to storage. The third byte says how.
+namespace clot
+
+priv const CHANGED_VERSION: u8 = 2
+/// The bits of the third byte. Any other bit is refused.
+priv const PACKED: u8 = 1
+priv const ENCRYPTED: u8 = 2
+
+priv const HEAD_LEN: u64 = 3
+
+/// The same row, compressed. Comes back as it was if that wouldn't make it smaller. Store the result, and
+/// give either one to [[Clot.saved]].
+pub fn pack(row: Row) -> Row {
+    if row.bytes.len() < 2 || row.bytes[0] != ROW_VERSION { return row.clone() }
+    let body = row.bytes[2..row.bytes.len()]
+    // Its length is kept in 4 bytes.
+    if body.len() > 0x7fff_ffff { return row.clone() }
+    let out: Vec<u8> = [CHANGED_VERSION, row.bytes[1], PACKED]
+    out.push_u32_le(body.len().to_u32())
+    std.compress.deflate.deflate_into(body, mut out)
+    if out.len() >= row.bytes.len() { return row.clone() }
+    Row { seq: row.seq, snapshot: row.snapshot, bytes: out }
+}
+
+/// The oldest version of a stream that may hold this row.
+pub fn Row.version(r: Row) -> u32 { version_of(r.bytes) }
+
+priv fn version_of(bytes: [u8]) -> u32 { if bytes.len() > 0 && bytes[0] == CHANGED_VERSION { 2 } else { 1 } }
+
+/// Whether these are the bytes of an encrypted row, which only [[Seal.open]] can read.
+pub fn is_sealed(bytes: [u8]) -> bool { bytes.len() >= HEAD_LEN && bytes[0] == CHANGED_VERSION && bytes[2] & ENCRYPTED != 0 }
+
+/// Undoes a compressed version 2 row, back to the version 1 row it was made from.
+priv fn plain(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() < HEAD_LEN { fail .Corrupt { at: bytes.len() } }
+    if is_sealed(bytes) { fail .Locked }
+    if bytes[2] != PACKED { fail .Corrupt { at: 2 } }
+    let r = std.bytes.Reader.new(bytes)
+    r.skip(HEAD_LEN) ?? fail .Corrupt { at: HEAD_LEN }
+    let .Some(len) = r.u32_le() else { fail .Corrupt { at: HEAD_LEN } }
+    let at = r.pos()
+    let packed = bytes[at..bytes.len()]
+    let options = std.compress.deflate.Options { max_out: len.to_u64() }
+    let got = try { std.compress.deflate.inflate_consumed(packed, options, std.compress.deflate.WINDOW)? } catch { _ => fail .Corrupt { at } }
+    if got.bytes.len() != len.to_u64() || got.consumed != packed.len() { fail .Corrupt { at } }
+    let out: Vec<u8> = [ROW_VERSION, bytes[1]]
+    out.push_bytes(got.bytes)
+    out
+}
